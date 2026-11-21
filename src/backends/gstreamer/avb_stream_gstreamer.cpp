@@ -199,9 +199,32 @@ int64_t clock_to_ticks(AvbGstFuncs &gst, GstClockTime time, int timescale) {
     return (int64_t)gst.gst_util_uint64_scale_round(time, (guint64)timescale, GST_SECOND);
 }
 
+// A buffer's time as the stream it was pushed with had it. Encoders that may
+// reorder (x264enc, the GstVideoEncoder minimum PTS) shift their output by
+// 1000 hours so no DTS goes negative, and shift the segment's start with it:
+// the time is the buffer's less the segment's start, plus its stream time.
+// Signed: a DTS can come before the first PTS.
+int64_t stream_ticks(AvbGstFuncs &gst, const GstSegment *segment, GstClockTime time,
+                     int timescale) {
+    if (!GST_CLOCK_TIME_IS_VALID(time)) return -1;
+    if (!segment || segment->format != GST_FORMAT_TIME)
+        return clock_to_ticks(gst, time, timescale);
+    const int64_t nanos = (int64_t)time - (int64_t)segment->start + (int64_t)segment->time;
+    const int64_t magnitude = (int64_t)gst.gst_util_uint64_scale_round(
+        (guint64)(nanos < 0 ? -nanos : nanos), (guint64)timescale, GST_SECOND);
+    return nanos < 0 ? -magnitude : magnitude;
+}
+
 } // namespace
 
 /* =============================================================== pipeline */
+
+void AvbStreamGstPipeline::force_keyframe() {
+    if (!m_src) return;
+    m_gst.gst_element_send_event(
+        m_src, m_gst.gst_video_event_new_downstream_force_key_unit(
+                   GST_CLOCK_TIME_NONE, GST_CLOCK_TIME_NONE, GST_CLOCK_TIME_NONE, TRUE, 0));
+}
 
 bool AvbStreamGstPipeline::start(const std::string &description, const std::string &src_caps,
                                  std::string &error) {
@@ -413,14 +436,7 @@ avb_result AvbStreamEncoderGStreamer::send_video(const avb_video_frame &frame, d
                                                  bool force_keyframe) {
     if (!m_pipe || !m_pipe->running() || !m_is_video) return AVB_ERROR_INVALID_ARGUMENT;
     const avb_video_encode_params &v = m_video.params.video;
-    if (force_keyframe && m_pipe->encoder()) {
-        GstPad *pad = m_gst.gst_element_get_static_pad(m_pipe->encoder(), "src");
-        if (pad) {
-            m_gst.gst_pad_send_event(
-                pad, m_gst.gst_video_event_new_upstream_force_key_unit(GST_CLOCK_TIME_NONE, TRUE, 0));
-            m_gst.gst_object_unref(pad);
-        }
-    }
+    if (force_keyframe) m_pipe->force_keyframe();
     // Repack into the GST_ROUND_UP_4 layout raw-video caps imply.
     const AvbPlaneLayout layout = avb_plane_layout(v.input_format, v.width, v.height, 4);
     const AvbPlaneLayout active = avb_plane_layout(v.input_format, v.width, v.height, 1);
@@ -505,8 +521,9 @@ avb_result AvbStreamEncoderGStreamer::receive(AvbStreamEncodedPacket &out) {
     }
     out.data.assign(map.data, map.data + map.size);
     m_gst.gst_buffer_unmap(buf, &map);
-    out.pts = clock_to_ticks(m_gst, GST_BUFFER_PTS(buf), timescale);
-    out.dts = clock_to_ticks(m_gst, GST_BUFFER_DTS(buf), timescale);
+    const GstSegment *segment = m_gst.gst_sample_get_segment(sample);
+    out.pts = stream_ticks(m_gst, segment, GST_BUFFER_PTS(buf), timescale);
+    out.dts = stream_ticks(m_gst, segment, GST_BUFFER_DTS(buf), timescale);
     out.duration = clock_to_ticks(m_gst, GST_BUFFER_DURATION(buf), timescale);
     out.keyframe = !GST_BUFFER_FLAG_IS_SET(buf, GST_BUFFER_FLAG_DELTA_UNIT);
     m_gst.gst_mini_object_unref((GstMiniObject *)sample);

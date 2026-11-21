@@ -24,6 +24,10 @@ public:
     bool push(const void *data, size_t size, GstClockTime pts, GstClockTime duration,
               bool delta_unit, std::string &error);
     void end_of_stream();
+    // The next frame pushed comes out a keyframe: a downstream force-key-unit
+    // event queued in appsrc, in order with the frames. An upstream one sent
+    // to the encoder is ignored by x264enc and the VA encoders alike.
+    void force_keyframe();
     // Next sample within `timeout` (0 = poll). nullptr when none; `eos` set at the end.
     GstSample *pull(GstClockTime timeout, bool &eos);
     bool bus_error(std::string &error);
