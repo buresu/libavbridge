@@ -5,6 +5,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
 #include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_drm.h>
@@ -67,6 +68,7 @@ struct AvbFFmpegFuncs {
     void (*av_channel_layout_uninit)(AVChannelLayout *);
     int (*av_channel_layout_copy)(AVChannelLayout *, const AVChannelLayout *);
     void (*av_channel_layout_default)(AVChannelLayout *, int);
+    const AVPixFmtDescriptor *(*av_pix_fmt_desc_get)(enum AVPixelFormat);
 
     // swresample
     SwrContext *(*swr_alloc)();

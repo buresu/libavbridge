@@ -198,6 +198,13 @@ void check_cpu_frame_layout(Context &test, const avb_video_frame &frame,
                  "software decode preserves the source color range");
     }
   }
+  // The fixture is tagged SMPTE 170M throughout: SD primaries, an SDR curve.
+  if (backend == AVB_BACKEND_FFMPEG) {
+    test.equal(frame.color_primaries, AVB_COLOR_PRIMARIES_BT601,
+               "the source primaries are reported");
+    test.equal(frame.color_transfer, AVB_COLOR_TRANSFER_SDR,
+               "the source transfer is reported");
+  }
 
   for (int plane = 0; plane < frame.plane_count; ++plane) {
     test.check(frame.plane_data[plane] != nullptr,

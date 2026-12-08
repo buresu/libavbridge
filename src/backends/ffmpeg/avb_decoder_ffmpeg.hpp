@@ -107,10 +107,13 @@ private:
     AVPixelFormat    m_sws_src_fmt    = AV_PIX_FMT_NONE;
     AVColorSpace     m_sws_src_space  = AVCOL_SPC_UNSPECIFIED;
     AVColorRange     m_sws_src_range  = AVCOL_RANGE_UNSPECIFIED;
+    AVPixelFormat    m_sws_dst_fmt    = AV_PIX_FMT_NONE;
 
     // Requested output pixel format and its libav equivalent.
     avb_pixel_format m_video_format   = AVB_PIXEL_FORMAT_BGRA8;
     AVPixelFormat    m_dst_av_fmt     = AV_PIX_FMT_BGRA;
+    // NV12 requested, P010 taken for a source deeper than eight bits.
+    bool             m_accept_high_bit_depth = false;
     avb_video_memory_type m_video_memory = AVB_VIDEO_MEMORY_CPU;
     avb_video_external_type m_video_external_type =
         AVB_VIDEO_EXTERNAL_NONE;

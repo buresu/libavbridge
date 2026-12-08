@@ -273,6 +273,7 @@ static bool load_functions(AvbFFmpegFuncs &out_funcs, char *err_buf, int err_buf
     LOAD_SYM(g_handle_avutil, out_funcs, av_channel_layout_uninit);
     LOAD_SYM(g_handle_avutil, out_funcs, av_channel_layout_copy);
     LOAD_SYM(g_handle_avutil, out_funcs, av_channel_layout_default);
+    LOAD_SYM(g_handle_avutil, out_funcs, av_pix_fmt_desc_get);
 
     LOAD_SYM(g_handle_swresample, out_funcs, swr_alloc);
     LOAD_SYM(g_handle_swresample, out_funcs, swr_alloc_set_opts2);

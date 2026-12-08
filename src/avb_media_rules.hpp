@@ -170,6 +170,10 @@ inline bool valid_pixel_format(avb_pixel_format format) {
         case AVB_PIXEL_FORMAT_BC3_YCOCG:
         case AVB_PIXEL_FORMAT_BC3_YCOCG_BC4_A:
             return true;
+        case AVB_PIXEL_FORMAT_P010:
+            // Decoder output only, by accept_high_bit_depth_video: nothing
+            // converts to it on request, nor encodes from it.
+            return false;
     }
     return false;
 }

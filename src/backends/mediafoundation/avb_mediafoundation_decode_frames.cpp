@@ -27,17 +27,20 @@ void initialize_cpu_frame(
         frame.dmabuf_fd[plane] = -1;
 }
 
+// NV12, or P010 with `sample_bytes` 2: the same planes, two bytes a sample.
 bool copy_nv12(
     IMFSample *sample,
     int width,
     int height,
     int buffer_height,
     int source_stride,
+    int sample_bytes,
     unsigned char *output) {
     const int chroma_rows = (height + 1) / 2;
-    const int chroma_row_bytes = (width + 1) / 2 * 2;
+    const int chroma_row_bytes = (width + 1) / 2 * 2 * sample_bytes;
+    const int luma_row_bytes = width * sample_bytes;
     const std::size_t y_size =
-        static_cast<std::size_t>(width) * height;
+        static_cast<std::size_t>(luma_row_bytes) * height;
 
     DWORD buffer_count = 0;
     sample->GetBufferCount(&buffer_count);
@@ -58,9 +61,9 @@ bool copy_nv12(
                     scan0 + static_cast<ptrdiff_t>(pitch) * buffer_height;
                 for (int row = 0; row < height; ++row) {
                     std::memcpy(
-                        output + static_cast<std::size_t>(row) * width,
+                        output + static_cast<std::size_t>(row) * luma_row_bytes,
                         scan0 + static_cast<ptrdiff_t>(row) * pitch,
-                        width);
+                        luma_row_bytes);
                 }
                 for (int row = 0; row < chroma_rows; ++row) {
                     std::memcpy(
@@ -93,9 +96,9 @@ bool copy_nv12(
         data + static_cast<std::size_t>(stride) * buffer_height;
     for (int row = 0; row < height; ++row) {
         std::memcpy(
-            output + static_cast<std::size_t>(row) * width,
+            output + static_cast<std::size_t>(row) * luma_row_bytes,
             data + static_cast<std::size_t>(row) * stride,
-            width);
+            luma_row_bytes);
     }
     for (int row = 0; row < chroma_rows; ++row) {
         std::memcpy(
@@ -271,14 +274,16 @@ avb_result mf_decode_copy_cpu_frame(
     if (!sample || width <= 0 || height <= 0 || buffer_height < height)
         return AVB_ERROR_DECODE_FAILED;
 
-    if (output_format == AVB_PIXEL_FORMAT_NV12) {
+    if (output_format == AVB_PIXEL_FORMAT_NV12 ||
+        output_format == AVB_PIXEL_FORMAT_P010) {
+        const int sample_bytes = output_format == AVB_PIXEL_FORMAT_P010 ? 2 : 1;
         const std::size_t y_size =
-            static_cast<std::size_t>(width) * height;
-        const int chroma_row_bytes = (width + 1) / 2 * 2;
+            static_cast<std::size_t>(width) * sample_bytes * height;
+        const int chroma_row_bytes = (width + 1) / 2 * 2 * sample_bytes;
         storage.resize(y_size + static_cast<size_t>(chroma_row_bytes) * ((height + 1) / 2));
         if (!copy_nv12(
                 sample, width, height, buffer_height, source_stride,
-                storage.data())) {
+                sample_bytes, storage.data())) {
             return AVB_ERROR_DECODE_FAILED;
         }
 
@@ -286,7 +291,7 @@ avb_result mf_decode_copy_cpu_frame(
             output, width, height, output_format, pts_sec);
         output.plane_count = 2;
         output.plane_data[0] = storage.data();
-        output.plane_stride[0] = width;
+        output.plane_stride[0] = width * sample_bytes;
         output.plane_offset[0] = 0;
         output.plane_data[1] = storage.data() + y_size;
         output.plane_stride[1] = chroma_row_bytes;

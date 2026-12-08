@@ -93,6 +93,69 @@ bool get_blob(
     return true;
 }
 
+avb_color_primaries primaries_from_mf(UINT32 primaries) {
+    switch (primaries) {
+    case MFVideoPrimaries_BT709:
+        return AVB_COLOR_PRIMARIES_BT709;
+    case MFVideoPrimaries_BT470_2_SysBG:
+    case MFVideoPrimaries_SMPTE170M:
+    case MFVideoPrimaries_SMPTE240M:
+    case MFVideoPrimaries_EBU3213:
+    case MFVideoPrimaries_SMPTE_C:
+        return AVB_COLOR_PRIMARIES_BT601;
+    case MFVideoPrimaries_BT2020:
+        return AVB_COLOR_PRIMARIES_BT2020;
+    default:
+        return AVB_COLOR_PRIMARIES_UNKNOWN;
+    }
+}
+
+avb_color_transfer transfer_from_mf(UINT32 transfer) {
+    switch (transfer) {
+    case MFVideoTransFunc_2084:
+        return AVB_COLOR_TRANSFER_PQ;
+    case MFVideoTransFunc_HLG:
+        return AVB_COLOR_TRANSFER_HLG;
+    case MFVideoTransFunc_18:
+    case MFVideoTransFunc_20:
+    case MFVideoTransFunc_22:
+    case MFVideoTransFunc_709:
+    case MFVideoTransFunc_240M:
+    case MFVideoTransFunc_sRGB:
+    case MFVideoTransFunc_28:
+    case MFVideoTransFunc_709_sym:
+    case MFVideoTransFunc_2020_const:
+    case MFVideoTransFunc_2020:
+    case MFVideoTransFunc_26:
+        return AVB_COLOR_TRANSFER_SDR;
+    default:
+        return AVB_COLOR_TRANSFER_UNKNOWN;
+    }
+}
+
+// Whether the container says the stream has more than eight bits a sample.
+// Media Foundation has no bit depth attribute; these say it in other words:
+// an HEVC or VP9 profile of 2 or more (Main 10 and up; profile 2 and 3), and
+// an HDR transfer or the BT.2020 gamut, which 8-bit video does not carry.
+// Asked before the output type is set, because the reader's video
+// processor would otherwise make P010 out of any stream, eight bits or not.
+bool native_high_bit_depth(IMFMediaType *native) {
+    if (!native) return false;
+    UINT32 value = 0;
+    if (SUCCEEDED(native->GetUINT32(MF_MT_TRANSFER_FUNCTION, &value)) &&
+        (value == MFVideoTransFunc_2084 || value == MFVideoTransFunc_HLG))
+        return true;
+    if (SUCCEEDED(native->GetUINT32(MF_MT_VIDEO_PRIMARIES, &value)) &&
+        value == MFVideoPrimaries_BT2020)
+        return true;
+    GUID subtype = GUID_NULL;
+    native->GetGUID(MF_MT_SUBTYPE, &subtype);
+    const std::string codec = subtype_name(subtype);
+    return (codec == "hevc" || codec == "vp9") &&
+           SUCCEEDED(native->GetUINT32(MF_MT_VIDEO_PROFILE, &value)) &&
+           value >= 2;
+}
+
 } // namespace
 
 void mf_decode_find_stream_indices(
@@ -196,6 +259,12 @@ HRESULT mf_decode_refresh_video_format(
     if (FAILED(hr)) return hr;
     if (native_output && !IsEqualGUID(subtype, MFVideoFormat_NV12))
         return MF_E_INVALIDMEDIATYPE;
+    // NV12 or P010, whichever the reader settled on (a format change can
+    // also move between them).
+    const bool p010 = IsEqualGUID(subtype, MFVideoFormat_P010);
+    if (format->pixel_format == AVB_PIXEL_FORMAT_NV12 ||
+        format->pixel_format == AVB_PIXEL_FORMAT_P010)
+        format->pixel_format = p010 ? AVB_PIXEL_FORMAT_P010 : AVB_PIXEL_FORMAT_NV12;
 
     UINT32 width = 0;
     UINT32 height = 0;
@@ -228,10 +297,20 @@ HRESULT mf_decode_refresh_video_format(
     // when the decoder passed it on; the container's type is the fallback.
     format->color_matrix = AVB_COLOR_MATRIX_UNKNOWN;
     format->color_range = AVB_COLOR_RANGE_UNKNOWN;
+    format->color_primaries = AVB_COLOR_PRIMARIES_UNKNOWN;
+    format->color_transfer = AVB_COLOR_TRANSFER_UNKNOWN;
     ComPtr<IMFMediaType> native;
     reader->GetNativeMediaType(stream, 0, &native);
     for (IMFMediaType *type : {current.Get(), native.Get()}) {
         if (!type) continue;
+        UINT32 primaries = 0;
+        if (format->color_primaries == AVB_COLOR_PRIMARIES_UNKNOWN &&
+            SUCCEEDED(type->GetUINT32(MF_MT_VIDEO_PRIMARIES, &primaries)))
+            format->color_primaries = primaries_from_mf(primaries);
+        UINT32 transfer = 0;
+        if (format->color_transfer == AVB_COLOR_TRANSFER_UNKNOWN &&
+            SUCCEEDED(type->GetUINT32(MF_MT_TRANSFER_FUNCTION, &transfer)))
+            format->color_transfer = transfer_from_mf(transfer);
         UINT32 matrix = 0;
         if (format->color_matrix == AVB_COLOR_MATRIX_UNKNOWN &&
             SUCCEEDED(type->GetUINT32(MF_MT_YUV_MATRIX, &matrix))) {
@@ -277,7 +356,8 @@ HRESULT mf_decode_refresh_video_format(
         format->bottom_up = false;
         format->stride = IsEqualGUID(subtype, MFVideoFormat_ARGB32)
             ? static_cast<int>(width) * 4
-            : static_cast<int>(width);
+            : p010 ? static_cast<int>(width) * 2
+                   : static_cast<int>(width);
     }
     return S_OK;
 }
@@ -287,6 +367,7 @@ HRESULT mf_decode_configure_video(
     unsigned long stream,
     avb_pixel_format requested_format,
     bool native_output,
+    bool accept_high_bit_depth,
     MfDecodeVideoFormat *format) {
     if (!reader || !format) return E_POINTER;
     *format = {};
@@ -311,13 +392,26 @@ HRESULT mf_decode_configure_video(
         return MF_E_INVALIDMEDIATYPE;
     }
 
-    ComPtr<IMFMediaType> requested;
-    HRESULT hr = MFCreateMediaType(&requested);
-    if (FAILED(hr)) return hr;
-    requested->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    requested->SetGUID(MF_MT_SUBTYPE, subtype);
+    auto request = [&](const GUID &output) {
+        ComPtr<IMFMediaType> requested;
+        HRESULT result = MFCreateMediaType(&requested);
+        if (FAILED(result)) return result;
+        requested->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        requested->SetGUID(MF_MT_SUBTYPE, output);
+        return reader->SetCurrentMediaType(stream, nullptr, requested.Get());
+    };
 
-    hr = reader->SetCurrentMediaType(stream, nullptr, requested.Get());
+    // Ten bits kept as ten where the caller takes P010 and the stream has
+    // them; NV12 when the decoder will not give P010.
+    HRESULT hr = E_FAIL;
+    if (accept_high_bit_depth && !native_output &&
+        format->pixel_format == AVB_PIXEL_FORMAT_NV12) {
+        ComPtr<IMFMediaType> native;
+        reader->GetNativeMediaType(stream, 0, &native);
+        if (native_high_bit_depth(native.Get()))
+            hr = request(MFVideoFormat_P010);
+    }
+    if (FAILED(hr)) hr = request(subtype);
     if (FAILED(hr)) return hr;
     reader->SetStreamSelection(stream, TRUE);
     return mf_decode_refresh_video_format(

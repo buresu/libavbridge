@@ -32,6 +32,7 @@ avb_add_test_binary(avb_encoder_input conformance/encoder_input.cpp)
 avb_add_test_binary(avb_odd_dimensions conformance/odd_dimensions.cpp)
 target_include_directories(avb_odd_dimensions PRIVATE ${PROJECT_SOURCE_DIR}/src)
 avb_add_test_binary(avb_io conformance/io.cpp)
+avb_add_test_binary(avb_high_bit_depth conformance/high_bit_depth.cpp)
 if(WIN32 AND AVB_ENABLE_FFMPEG)
     avb_add_test_binary(avb_ffmpeg_windows platform/ffmpeg_windows.cpp)
     # Keep loader tests independent of avbridge's process-lifetime DLL cache.
@@ -152,7 +153,7 @@ if(FFMPEG_EXECUTABLE)
         OUTPUT "${AVB_FIXTURE}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${AVB_OUT}"
         COMMAND ${FFMPEG_EXECUTABLE} -y -loglevel error
-                -f lavfi -i "testsrc=duration=3:size=320x240:rate=25"
+                -f lavfi -i "testsrc=duration=3:size=320x240:rate=25,setparams=range=tv:colorspace=smpte170m:color_primaries=smpte170m:color_trc=smpte170m"
                 -f lavfi -i "sine=frequency=440:duration=3"
                 -c:v libx264 -c:a aac -pix_fmt yuv420p -ar 44100 -ac 1
                 -color_range tv -colorspace smpte170m
@@ -314,6 +315,31 @@ if(FFMPEG_EXECUTABLE)
             "conformance;io;backend-${be}"
             "${AVB_FIXTURE}" ${be})
     endforeach()
+
+    # 10-bit HDR video: a flat picture in known 10-bit codes (luma 600,
+    # neutral chroma), tagged PQ / BT.2020. Needs libx265 for Main 10. The
+    # tags go on the frames (setparams): newer ffmpeg takes the encoder's
+    # from them, over -color_trc and the like.
+    execute_process(COMMAND ${FFMPEG_EXECUTABLE} -hide_banner -encoders
+        OUTPUT_VARIABLE _avb_encoders ERROR_QUIET)
+    if(_avb_encoders MATCHES "libx265")
+        set(AVB_HDR_FIXTURE "${AVB_OUT}/high_bit_depth.mp4")
+        add_custom_command(OUTPUT "${AVB_HDR_FIXTURE}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${AVB_OUT}"
+            COMMAND ${FFMPEG_EXECUTABLE} -y -loglevel error
+                -f lavfi -i "nullsrc=s=64x64:r=10:d=1,format=yuv420p10le,geq=lum=600:cb=512:cr=512,setparams=range=tv:colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084"
+                -c:v libx265 -pix_fmt yuv420p10le -x265-params log-level=error
+                -tag:v hvc1 -color_range tv -colorspace bt2020nc
+                -color_primaries bt2020 -color_trc smpte2084
+                "${AVB_HDR_FIXTURE}"
+            VERBATIM)
+        add_custom_target(avb_hdr_fixture DEPENDS "${AVB_HDR_FIXTURE}")
+        add_dependencies(avb_high_bit_depth avb_hdr_fixture)
+        foreach(be ${_avb_explicit_backends})
+            avb_add_ctest(high_bit_depth_${be} avb_high_bit_depth
+                "conformance;decode;hdr;backend-${be}" "${AVB_HDR_FIXTURE}" ${be})
+        endforeach()
+    endif()
 
     foreach(be ${_avb_explicit_backends})
         if(be STREQUAL "ffmpeg" OR be STREQUAL "gstreamer" OR

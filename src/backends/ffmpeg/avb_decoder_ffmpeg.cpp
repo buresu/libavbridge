@@ -43,9 +43,38 @@ static avb_color_matrix avb_color_matrix_from_ffmpeg(AVColorSpace space) {
     }
 }
 
+static avb_color_primaries avb_color_primaries_from_ffmpeg(AVColorPrimaries primaries) {
+    switch (primaries) {
+        case AVCOL_PRI_BT709:     return AVB_COLOR_PRIMARIES_BT709;
+        case AVCOL_PRI_BT470BG:
+        case AVCOL_PRI_SMPTE170M:
+        case AVCOL_PRI_SMPTE240M: return AVB_COLOR_PRIMARIES_BT601;
+        case AVCOL_PRI_BT2020:    return AVB_COLOR_PRIMARIES_BT2020;
+        default:                  return AVB_COLOR_PRIMARIES_UNKNOWN;
+    }
+}
+
+static avb_color_transfer avb_color_transfer_from_ffmpeg(AVColorTransferCharacteristic trc) {
+    switch (trc) {
+        case AVCOL_TRC_SMPTE2084:    return AVB_COLOR_TRANSFER_PQ;
+        case AVCOL_TRC_ARIB_STD_B67: return AVB_COLOR_TRANSFER_HLG;
+        case AVCOL_TRC_BT709:
+        case AVCOL_TRC_GAMMA22:
+        case AVCOL_TRC_GAMMA28:
+        case AVCOL_TRC_SMPTE170M:
+        case AVCOL_TRC_SMPTE240M:
+        case AVCOL_TRC_IEC61966_2_1:
+        case AVCOL_TRC_BT2020_10:
+        case AVCOL_TRC_BT2020_12:    return AVB_COLOR_TRANSFER_SDR;
+        default:                     return AVB_COLOR_TRANSFER_UNKNOWN;
+    }
+}
+
 static void avb_fill_ffmpeg_color(const AVFrame *frame, avb_video_frame &out) {
     out.color_range = avb_color_range_from_ffmpeg(frame->color_range);
     out.color_matrix = avb_color_matrix_from_ffmpeg(frame->colorspace);
+    out.color_primaries = avb_color_primaries_from_ffmpeg(frame->color_primaries);
+    out.color_transfer = avb_color_transfer_from_ffmpeg(frame->color_trc);
 }
 
 AvbDecoderFFmpeg::AvbDecoderFFmpeg() {
@@ -694,6 +723,8 @@ avb_result AvbDecoderFFmpeg::setup_after_open(const avb_decode_options &options)
                     set_error("Requested video pixel format is not supported by FFmpeg conversion.");
                     return AVB_ERROR_INVALID_ARGUMENT;
             }
+            m_accept_high_bit_depth = options.accept_high_bit_depth_video != 0 &&
+                                      m_video_format == AVB_PIXEL_FORMAT_NV12;
         }
     }
 
@@ -1070,15 +1101,29 @@ avb_result AvbDecoderFFmpeg::fill_cpu_video_frame(
     int h = frame->height;
     AVPixelFormat src_fmt = (AVPixelFormat)frame->format;
 
+    // A source deeper than eight bits keeps them as P010 where the caller
+    // takes it; NV12 would cut a 10-bit (HDR) picture to eight and band it.
+    avb_pixel_format out_format = m_video_format;
+    AVPixelFormat dst_fmt = m_dst_av_fmt;
+    if (m_accept_high_bit_depth) {
+        const AVPixFmtDescriptor *desc = m_ff.av_pix_fmt_desc_get(src_fmt);
+        if (desc && desc->nb_components > 0 && desc->comp[0].depth > 8 &&
+            !(desc->flags & AV_PIX_FMT_FLAG_RGB)) {
+            out_format = AVB_PIXEL_FORMAT_P010;
+            dst_fmt = AV_PIX_FMT_P010LE;
+        }
+    }
+
     // Rebuild swscale context if source properties changed
     const AVColorSpace src_space = frame->colorspace;
     const AVColorRange src_range = frame->color_range;
     if (!m_sws || m_sws_src_w != w || m_sws_src_h != h || m_sws_src_fmt != src_fmt ||
-        m_sws_src_space != src_space || m_sws_src_range != src_range) {
+        m_sws_src_space != src_space || m_sws_src_range != src_range ||
+        m_sws_dst_fmt != dst_fmt) {
         if (m_sws) m_ff.sws_freeContext(m_sws);
         m_sws = m_ff.sws_getContext(
             w, h, src_fmt,
-            w, h, m_dst_av_fmt,
+            w, h, dst_fmt,
             SWS_BILINEAR, nullptr, nullptr, nullptr);
         if (!m_sws) {
             set_error("sws_getContext failed (unsupported pixel format?).");
@@ -1097,8 +1142,8 @@ avb_result AvbDecoderFFmpeg::fill_cpu_video_frame(
         const int full_range = src_range == AVCOL_RANGE_JPEG ? 1 : 0;
         // RGB output is always full range. YUV output keeps the source's
         // range, which is what the frame reports below.
-        const bool rgb_out = m_dst_av_fmt == AV_PIX_FMT_RGBA ||
-                             m_dst_av_fmt == AV_PIX_FMT_BGRA;
+        const bool rgb_out = dst_fmt == AV_PIX_FMT_RGBA ||
+                             dst_fmt == AV_PIX_FMT_BGRA;
         // Fails only for RGB sources, which have no matrix to apply.
         m_ff.sws_setColorspaceDetails(m_sws, coefficients, full_range,
                                       coefficients,
@@ -1109,11 +1154,12 @@ avb_result AvbDecoderFFmpeg::fill_cpu_video_frame(
         m_sws_src_fmt = src_fmt;
         m_sws_src_space = src_space;
         m_sws_src_range = src_range;
+        m_sws_dst_fmt = dst_fmt;
     }
 
     // Lay out the destination buffer per output format. FFmpeg writes its own
     // buffer, so plane strides are the exact width (no alignment).
-    AvbPlaneLayout layout = avb_plane_layout(m_video_format, w, h, 1);
+    AvbPlaneLayout layout = avb_plane_layout(out_format, w, h, 1);
     int    plane_count = layout.plane_count;
     int   *dst_stride  = layout.stride;
     size_t *plane_off  = layout.offset;
@@ -1129,7 +1175,7 @@ avb_result AvbDecoderFFmpeg::fill_cpu_video_frame(
     out_frame = {};
     out_frame.width       = w;
     out_frame.height      = h;
-    out_frame.format      = m_video_format;
+    out_frame.format      = out_format;
     out_frame.pts_sec     = pts_sec;
     avb_fill_ffmpeg_color(frame, out_frame);
     out_frame.memory_type = AVB_VIDEO_MEMORY_CPU;
@@ -1196,6 +1242,8 @@ avb_result AvbDecoderFFmpeg::read_video_frame(avb_video_frame &out_frame) {
                     m_hw_transfer_frame->pts = m_video_frame->pts;
                     m_hw_transfer_frame->color_range = m_video_frame->color_range;
                     m_hw_transfer_frame->colorspace = m_video_frame->colorspace;
+                    m_hw_transfer_frame->color_primaries = m_video_frame->color_primaries;
+                    m_hw_transfer_frame->color_trc = m_video_frame->color_trc;
                     output_frame = m_hw_transfer_frame;
                 }
                 frame_res = fill_cpu_video_frame(output_frame, frame_pts, out_frame);

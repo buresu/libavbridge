@@ -145,6 +145,12 @@ void check_defaults(Context &test) {
              "BT.709 color matrix has a stable ABI value");
   test.equal(AVB_COLOR_MATRIX_BT2020_NCL, 3,
              "BT.2020 NCL color matrix has a stable ABI value");
+  test.equal(AVB_COLOR_PRIMARIES_BT2020, 3,
+             "BT.2020 primaries have a stable ABI value");
+  test.equal(AVB_COLOR_TRANSFER_PQ, 2, "PQ transfer has a stable ABI value");
+  test.equal(AVB_COLOR_TRANSFER_HLG, 3, "HLG transfer has a stable ABI value");
+  test.equal(AVB_PIXEL_FORMAT_P010, AVB_PIXEL_FORMAT_BC3_YCOCG_BC4_A + 1,
+             "P010 is added after the existing pixel formats");
 
   const avb_decode_options decode = avb_decode_options_default();
   test.equal(decode.backend, AVB_BACKEND_AUTO, "decode defaults to AUTO");
@@ -166,6 +172,8 @@ void check_defaults(Context &test) {
   test.equal(decode.audio_channels, 0, "decode keeps source channels");
   test.equal(decode.enable_custom_video_decoders, 1,
              "custom video decoders are enabled by default");
+  test.equal(decode.accept_high_bit_depth_video, 0,
+             "frames keep the requested format by default");
   test.check(decode.hardware_context == nullptr,
              "decode hardware context defaults to null");
 

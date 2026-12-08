@@ -120,6 +120,11 @@ typedef enum avb_pixel_format {
      * compressed format with plane_count 2 -- BC3's alpha channel is already
      * spent on luma, so the alpha cannot ride along in it. */
     AVB_PIXEL_FORMAT_BC3_YCOCG_BC4_A,
+    /* NV12's layout in 16-bit little-endian samples with the ten significant
+     * bits at the top (the low six are zero): 2 planes, Y, then interleaved
+     * CbCr at half size each way. What 10-bit (HDR) video decodes to; see
+     * avb_decode_options::accept_high_bit_depth_video. */
+    AVB_PIXEL_FORMAT_P010,
 } avb_pixel_format;
 
 typedef enum avb_video_memory_type {
@@ -189,6 +194,24 @@ typedef enum avb_color_matrix {
     AVB_COLOR_MATRIX_BT2020_NCL,
 } avb_color_matrix;
 
+/* The RGB primaries a frame's colours are relative to. */
+typedef enum avb_color_primaries {
+    AVB_COLOR_PRIMARIES_UNKNOWN = 0,
+    AVB_COLOR_PRIMARIES_BT709,
+    AVB_COLOR_PRIMARIES_BT601,  /* SMPTE 170M / BT.470 BG (SD) */
+    AVB_COLOR_PRIMARIES_BT2020,
+} avb_color_primaries;
+
+/* The transfer function from the signal to light. SDR covers the
+ * conventional gamma curves (BT.709, BT.601, sRGB, BT.2020's); PQ is
+ * SMPTE ST 2084 and HLG ARIB STD-B67, the two HDR ones. */
+typedef enum avb_color_transfer {
+    AVB_COLOR_TRANSFER_UNKNOWN = 0,
+    AVB_COLOR_TRANSFER_SDR,
+    AVB_COLOR_TRANSFER_PQ,
+    AVB_COLOR_TRANSFER_HLG,
+} avb_color_transfer;
+
 /* ------------------------------------------------------------------------- *
  * Shared media types
  * ------------------------------------------------------------------------- */
@@ -228,8 +251,14 @@ typedef struct avb_video_frame {
      * not provide it. Consumers should choose a resolution-based fallback. */
     avb_color_range color_range;
     avb_color_matrix color_matrix;
+    /* What the colours mean, for RGB and YUV frames alike. UNKNOWN as above;
+     * consumers should then assume BT.709 SDR. These describe the source --
+     * a backend that converts the pixels (to RGBA8, say) does not tone map
+     * or change primaries, so they still apply. */
+    avb_color_primaries color_primaries;
+    avb_color_transfer color_transfer;
 
-    /* Valid planes: 1 for packed (RGBA8/BGRA8), 2 for NV12 (Y, CbCr),
+    /* Valid planes: 1 for packed (RGBA8/BGRA8), 2 for NV12/P010 (Y, CbCr),
      * 3 for I420 (Y, Cb, Cr). For CPU frames, plane_offset[p] is the byte
      * offset from data to plane_data[p]. */
     int plane_count;
@@ -358,6 +387,12 @@ typedef struct avb_decode_options {
      * video_format up front -- the codec is only known once the file is open.
      * Leaving it 0 keeps the guarantee that frames arrive in video_format. */
     int accept_compressed_video;
+    /* 1 = with video_format NV12, a source of more than eight bits a sample
+     * (10-bit HEVC, AV1, VP9 -- HDR video) arrives as P010 instead, keeping
+     * its precision; an 8-bit one is still NV12. Backends that cannot produce
+     * P010 keep delivering NV12, so check each frame's format. 0 keeps the
+     * guarantee that frames arrive in video_format. */
+    int accept_high_bit_depth_video;
     /* Optional device context for decoded hardware/external frames.
      * Media Foundation interprets this as ID3D11Device*. The caller retains
      * ownership; the decoder takes its own reference while open. */
