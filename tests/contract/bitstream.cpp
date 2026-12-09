@@ -29,6 +29,7 @@ public:
     bits(0, len);
     bits(v, len + 1);
   }
+  void se(int32_t value) { ue(value > 0 ? (uint32_t)(2 * value - 1) : (uint32_t)(-2 * value)); }
   std::vector<uint8_t> finish() {
     bit(1); // rbsp_stop_one_bit
     while (m_bits % 8) bit(0);
@@ -67,6 +68,90 @@ std::vector<uint8_t> h264_sps(int width_mbs, int height_mbs, int crop_bottom) {
     w.bit(0);
   }
   w.bit(0); // vui_parameters_present_flag
+  return w.finish();
+}
+
+// A 320x240 Main 10 SPS (NAL header included) that goes through every
+// branch before the VUI: explicit and predicted scaling lists, a predicted
+// short-term reference picture set, long-term pictures. With `vui`, a video
+// signal description of BT.2020 / PQ / BT.2020 non-constant luminance.
+std::vector<uint8_t> hevc_sps(bool vui) {
+  BitWriter w;
+  w.bits(0x4201, 16); // NAL header: type 33, layer 0, temporal id 0
+  w.bits(0, 4);       // sps_video_parameter_set_id
+  w.bits(0, 3);       // sps_max_sub_layers_minus1
+  w.bit(1);           // sps_temporal_id_nesting_flag
+  w.bits(0, 2);       // general_profile_space
+  w.bit(0);           // general_tier_flag
+  w.bits(2, 5);       // general_profile_idc: Main 10
+  w.bits(0x20000000, 32);
+  w.bits(0x9, 4);  // progressive, interlaced, non-packed, frame-only
+  w.bits(0, 32);   // reserved constraint bits...
+  w.bits(0, 12);   // ...44 in all
+  w.bits(93, 8);   // general_level_idc
+  w.ue(0);         // sps_seq_parameter_set_id
+  w.ue(1);         // chroma_format_idc 4:2:0
+  w.ue(320);
+  w.ue(240);
+  w.bit(0);        // conformance_window_flag
+  w.ue(2);         // bit_depth_luma_minus8
+  w.ue(2);         // bit_depth_chroma_minus8
+  w.ue(4);         // log2_max_pic_order_cnt_lsb_minus4: 8 bits
+  w.bit(1);        // sps_sub_layer_ordering_info_present_flag
+  w.ue(4);
+  w.ue(0);
+  w.ue(0);
+  for (uint32_t v : {0u, 3u, 0u, 3u, 0u, 0u}) w.ue(v); // block sizes, depths
+  w.bit(1);        // scaling_list_enabled_flag
+  w.bit(1);        // sps_scaling_list_data_present_flag
+  for (int size_id = 0; size_id < 4; ++size_id) {
+    for (int matrix_id = 0; matrix_id < 6; matrix_id += size_id == 3 ? 3 : 1) {
+      const bool explicit_list = matrix_id == 0 && (size_id == 0 || size_id == 2);
+      w.bit(explicit_list ? 1 : 0);
+      if (!explicit_list) {
+        w.ue(0); // scaling_list_pred_matrix_id_delta
+        continue;
+      }
+      if (size_id > 1) w.se(-3); // scaling_list_dc_coef_minus8
+      for (int i = 0; i < (size_id == 0 ? 16 : 64); ++i) w.se(i % 3 - 1);
+    }
+  }
+  w.bit(1);        // amp_enabled_flag
+  w.bit(1);        // sample_adaptive_offset_enabled_flag
+  w.bit(0);        // pcm_enabled_flag
+  w.ue(2);         // num_short_term_ref_pic_sets
+  w.ue(1);         // set 0: one negative picture...
+  w.ue(0);         // ...no positive ones
+  w.ue(0);         // delta_poc_s0_minus1
+  w.bit(1);        // used_by_curr_pic_s0_flag
+  w.bit(1);        // set 1: inter_ref_pic_set_prediction_flag
+  w.bit(0);        // delta_rps_sign
+  w.ue(0);         // abs_delta_rps_minus1
+  w.bit(1);        // j = 0: used_by_curr_pic_flag
+  w.bit(0);        // j = 1: not used...
+  w.bit(1);        // ...but use_delta_flag
+  w.bit(1);        // long_term_ref_pics_present_flag
+  w.ue(1);         // num_long_term_ref_pics_sps
+  w.bits(5, 8);    // lt_ref_pic_poc_lsb_sps
+  w.bit(1);        // used_by_curr_pic_lt_sps_flag
+  w.bit(1);        // sps_temporal_mvp_enabled_flag
+  w.bit(1);        // strong_intra_smoothing_enabled_flag
+  w.bit(vui ? 1 : 0);
+  if (vui) {
+    w.bit(1);       // aspect_ratio_info_present_flag
+    w.bits(255, 8); // Extended_SAR
+    w.bits(1, 16);
+    w.bits(1, 16);
+    w.bit(0);       // overscan_info_present_flag
+    w.bit(1);       // video_signal_type_present_flag
+    w.bits(5, 3);   // video_format: unspecified
+    w.bit(0);       // video_full_range_flag
+    w.bit(1);       // colour_description_present_flag
+    w.bits(9, 8);   // BT.2020
+    w.bits(16, 8);  // PQ
+    w.bits(9, 8);   // BT.2020 non-constant luminance
+    w.bit(0);       // chroma_loc_info_present_flag
+  }
   return w.finish();
 }
 
@@ -134,6 +219,65 @@ int main() {
     const auto sets = annexb({sps, pps});
     test.equal(from_annexb.load_extradata(sets.data(), sets.size()), 0, "Annex-B extradata has no length size");
     test.check(from_annexb.complete(), "Annex-B extradata seeds parameter sets");
+  }
+
+  test.section("HEVC HDR signalling");
+  {
+    VideoSignal signal;
+    const auto sps = hevc_sps(true);
+    test.check(hevc_sps_video_signal(sps.data(), sps.size(), signal), "SPS with VUI parses");
+    test.check(signal.primaries == 9 && signal.transfer == 16 && signal.matrix == 9 &&
+                   !signal.full_range && signal.bit_depth == 10,
+               "VUI states BT.2020 / PQ / BT.2020 NCL, limited range, 10 bits");
+    int w = 0, h = 0;
+    test.check(hevc_sps_dimensions(sps.data(), sps.size(), w, h) && w == 320 && h == 240,
+               "the same SPS still gives its size");
+    const auto bare = hevc_sps(false);
+    VideoSignal unstated;
+    test.check(hevc_sps_video_signal(bare.data(), bare.size(), unstated) &&
+                   unstated.primaries == 2 && unstated.transfer == 2 && unstated.bit_depth == 10,
+               "an SPS without VUI states nothing");
+
+    avb_hdr_metadata hdr{};
+    hdr.has_mastering_display = 1;
+    hdr.red_x = 0.708, hdr.red_y = 0.292;
+    hdr.green_x = 0.170, hdr.green_y = 0.797;
+    hdr.blue_x = 0.131, hdr.blue_y = 0.046;
+    hdr.white_x = 0.3127, hdr.white_y = 0.3290;
+    hdr.max_luminance = 1000.0;
+    hdr.min_luminance = 0.0001;
+    hdr.has_content_light_level = 1;
+    hdr.max_content_light_level = 1000;
+    hdr.max_frame_average_light_level = 400;
+    const auto sei = hevc_hdr_sei(hdr);
+    std::vector<uint8_t> expected = {137, 24};
+    auto u16 = [&](uint32_t v) {
+      expected.push_back((uint8_t)(v >> 8));
+      expected.push_back((uint8_t)v);
+    };
+    // Green, blue, red, white in 0.00002 steps; luminance in 0.0001 cd/m2.
+    for (uint32_t v : {8500u, 39850u, 6550u, 2300u, 35400u, 14600u, 15635u, 16450u}) u16(v);
+    u16(10000000u >> 16);
+    u16(10000000u & 0xffff);
+    u16(0);
+    u16(1);
+    expected.insert(expected.end(), {144, 4});
+    u16(1000);
+    u16(400);
+    expected.push_back(0x80);
+    test.check(sei.size() > 2 && sei[0] == 0x4e && sei[1] == 0x01, "a prefix SEI NAL header");
+    test.check(sei.size() > 2 && nal_to_rbsp(sei.data() + 2, sei.size() - 2) == expected,
+               "mastering display and light levels in HEVC's order and units");
+    test.equal(sei.size(), expected.size() + 3, "the minimum luminance's zeros are escaped once");
+    test.check(hevc_sei_payload_types(sei.data(), sei.size()) == std::vector<int>{137, 144},
+               "both messages read back");
+    hdr.has_mastering_display = 0;
+    const auto light = hevc_hdr_sei(hdr);
+    test.check(hevc_sei_payload_types(light.data(), light.size()) == std::vector<int>{144},
+               "light levels alone");
+    hdr.has_content_light_level = 0;
+    test.check(hevc_hdr_sei(hdr).empty(), "nothing asked for, no SEI");
+    test.check(hevc_sei_payload_types(sps.data(), sps.size()).empty(), "an SPS is no SEI");
   }
 
   test.section("AAC and Opus configuration");

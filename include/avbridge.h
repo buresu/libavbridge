@@ -123,7 +123,8 @@ typedef enum avb_pixel_format {
     /* NV12's layout in 16-bit little-endian samples with the ten significant
      * bits at the top (the low six are zero): 2 planes, Y, then interleaved
      * CbCr at half size each way. What 10-bit (HDR) video decodes to; see
-     * avb_decode_options::accept_high_bit_depth_video. */
+     * avb_decode_options::accept_high_bit_depth_video. An elementary-stream
+     * encoder takes it for HEVC Main 10 (AVB_VIDEO_PROFILE_HEVC_MAIN10). */
     AVB_PIXEL_FORMAT_P010,
 } avb_pixel_format;
 
@@ -986,7 +987,27 @@ typedef enum avb_video_profile {
     AVB_VIDEO_PROFILE_H264_MAIN,
     AVB_VIDEO_PROFILE_H264_HIGH,
     AVB_VIDEO_PROFILE_HEVC_MAIN,
+    /* 10-bit 4:2:0, from P010 input: what HDR10 and HLG video are coded in.
+     * Media Foundation and FFmpeg only. */
+    AVB_VIDEO_PROFILE_HEVC_MAIN10,
 } avb_video_profile;
+
+/* An HDR stream's mastering display (SMPTE ST 2086) and content light
+ * levels (CTA-861.3). HEVC carries them as SEI messages (mastering display
+ * colour volume, content light level information) on every keyframe; a flag
+ * of 0 leaves its message out. */
+typedef struct avb_hdr_metadata {
+    int has_mastering_display;
+    /* CIE 1931 xy of the display's red, green and blue primaries and its
+     * white point. */
+    double red_x, red_y, green_x, green_y, blue_x, blue_y;
+    double white_x, white_y;
+    double max_luminance; /* cd/m2 */
+    double min_luminance; /* cd/m2 */
+    int has_content_light_level;
+    int max_content_light_level;       /* MaxCLL, cd/m2 */
+    int max_frame_average_light_level; /* MaxFALL, cd/m2 */
+} avb_hdr_metadata;
 
 typedef struct avb_video_stream_encode_params {
     avb_backend backend;
@@ -1006,6 +1027,20 @@ typedef struct avb_video_stream_encode_params {
      * joins mid-stream can start at any keyframe. */
     int repeat_parameter_sets;
     avb_bitstream_format bitstream;
+    /* What the input's colours mean, written into the stream's video
+     * signal description (H.264/HEVC VUI) so a player shows them as meant.
+     * UNKNOWN leaves the backend's own choice: BT.709 for HD sizes and
+     * BT.601 below, SDR, limited range -- what 8-bit RGB input is converted
+     * with. YUV input (NV12, I420, P010) is taken as already in this matrix
+     * and range; RGB input is converted with color_matrix where it is
+     * BT.709 or BT.601. HDR is HEVC Main 10 from P010: BT.2020 primaries
+     * and matrix with the PQ or HLG transfer. */
+    avb_color_primaries color_primaries;
+    avb_color_transfer color_transfer;
+    avb_color_matrix color_matrix;
+    avb_color_range color_range;
+    /* HEVC only: sent as SEI on every keyframe. */
+    avb_hdr_metadata hdr;
 } avb_video_stream_encode_params;
 
 typedef struct avb_audio_stream_encode_params {

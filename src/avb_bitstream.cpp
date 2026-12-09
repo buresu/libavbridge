@@ -1,6 +1,8 @@
 #include "avb_bitstream.hpp"
 #include "avb_h264_sps.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace avb::detail {
@@ -104,7 +106,9 @@ struct HevcSpsInfo {
     int height = 0;
 };
 
-bool parse_hevc_sps(const uint8_t *nal, size_t size, HevcSpsInfo &info) {
+// With `signal`, the parse goes on to the VUI's video signal description.
+bool parse_hevc_sps(const uint8_t *nal, size_t size, HevcSpsInfo &info,
+                    VideoSignal *signal = nullptr) {
     if (!nal || size < 15) return false;
     const std::vector<uint8_t> rbsp = nal_to_rbsp(nal + 2, size - 2);
     if (rbsp.size() < 13) return false;
@@ -152,7 +156,114 @@ bool parse_hevc_sps(const uint8_t *nal, size_t size, HevcSpsInfo &info) {
     const int sub_height = info.chroma_format_idc == 1 ? 2 : 1;
     info.width = (int)width - sub_width * (int)(left + right);
     info.height = (int)height - sub_height * (int)(top + bottom);
-    return info.width > 0 && info.height > 0;
+    if (info.width <= 0 || info.height <= 0) return false;
+    if (!signal) return true;
+
+    // On to the VUI: everything between is skipped, but has to be read.
+    const uint32_t log2_max_poc_lsb = r.ue() + 4;
+    const bool ordering_for_all = r.bit() != 0;
+    for (uint32_t i = ordering_for_all ? 0 : sub; i <= sub; ++i) {
+        r.ue(); // sps_max_dec_pic_buffering_minus1
+        r.ue(); // sps_max_num_reorder_pics
+        r.ue(); // sps_max_latency_increase_plus1
+    }
+    for (int i = 0; i < 6; ++i) r.ue(); // coding / transform block sizes, depths
+    if (r.bit() && r.bit()) {            // scaling_list_enabled, data present
+        for (int size_id = 0; size_id < 4; ++size_id) {
+            for (int matrix_id = 0; matrix_id < 6; matrix_id += size_id == 3 ? 3 : 1) {
+                if (!r.bit()) {
+                    r.ue(); // scaling_list_pred_matrix_id_delta
+                    continue;
+                }
+                const int coefficients = std::min(64, 1 << (4 + (size_id << 1)));
+                if (size_id > 1) r.se(); // scaling_list_dc_coef_minus8
+                for (int i = 0; i < coefficients && r.ok(); ++i) r.se();
+            }
+        }
+    }
+    r.bit(); // amp_enabled_flag
+    r.bit(); // sample_adaptive_offset_enabled_flag
+    if (r.bit()) { // pcm_enabled_flag
+        r.bits(8); // pcm sample bit depths
+        r.ue();
+        r.ue();
+        r.bit();
+    }
+    const uint32_t rps_count = r.ue();
+    if (!r.ok() || rps_count > 64) return false;
+    uint32_t delta_pocs[64] = {};
+    for (uint32_t idx = 0; idx < rps_count; ++idx) {
+        if (idx != 0 && r.bit()) { // inter_ref_pic_set_prediction_flag
+            r.bit();               // delta_rps_sign
+            r.ue();                // abs_delta_rps_minus1
+            // In an SPS the reference is always the set just before.
+            uint32_t count = 0;
+            for (uint32_t j = 0; j <= delta_pocs[idx - 1]; ++j) {
+                const bool used = r.bit() != 0;
+                if (used || r.bit()) ++count; // use_delta_flag
+            }
+            delta_pocs[idx] = count;
+        } else {
+            const uint32_t negative = r.ue();
+            const uint32_t positive = r.ue();
+            if (negative > 16 || positive > 16) return false;
+            for (uint32_t i = 0; i < negative + positive; ++i) {
+                r.ue();  // delta_poc_minus1
+                r.bit(); // used_by_curr_pic_flag
+            }
+            delta_pocs[idx] = negative + positive;
+        }
+        if (!r.ok()) return false;
+    }
+    if (r.bit()) { // long_term_ref_pics_present_flag
+        const uint32_t long_term = r.ue();
+        if (long_term > 32) return false;
+        for (uint32_t i = 0; i < long_term; ++i) {
+            r.bits((int)log2_max_poc_lsb);
+            r.bit();
+        }
+    }
+    r.bit(); // sps_temporal_mvp_enabled_flag
+    r.bit(); // strong_intra_smoothing_enabled_flag
+    signal->bit_depth = (int)info.bit_depth_luma_minus8 + 8;
+    if (!r.bit()) return r.ok(); // no VUI: nothing stated
+    if (r.bit()) {               // aspect_ratio_info_present_flag
+        if (r.bits(8) == 255) r.bits(32);
+    }
+    if (r.bit()) r.bit(); // overscan
+    if (r.bit()) {        // video_signal_type_present_flag
+        r.bits(3);        // video_format
+        signal->full_range = r.bit() != 0;
+        if (r.bit()) { // colour_description_present_flag
+            signal->primaries = (int)r.bits(8);
+            signal->transfer = (int)r.bits(8);
+            signal->matrix = (int)r.bits(8);
+        }
+    }
+    return r.ok();
+}
+
+// Add emulation prevention bytes: no 00 00 followed by 00-03 in a NAL.
+void append_escaped(std::vector<uint8_t> &out, const std::vector<uint8_t> &rbsp) {
+    int zeros = 0;
+    for (const uint8_t byte : rbsp) {
+        if (zeros >= 2 && byte <= 3) {
+            out.push_back(3);
+            zeros = 0;
+        }
+        out.push_back(byte);
+        zeros = byte == 0 ? zeros + 1 : 0;
+    }
+}
+
+uint16_t chromaticity(double value) {
+    // Units of 0.00002, 0 to 50000.
+    return static_cast<uint16_t>(std::lround(std::clamp(value, 0.0, 1.0) * 50000.0));
+}
+
+uint32_t luminance(double cd_m2) {
+    // Units of 0.0001 cd/m2.
+    return static_cast<uint32_t>(std::llround(std::clamp(cd_m2, 0.0, 400000.0) * 10000.0));
 }
 
 // Parse an MPEG-4 descriptor length (1-4 bytes, 7 bits each).
@@ -469,6 +580,75 @@ bool hevc_sps_dimensions(const uint8_t *nal, size_t size, int &width, int &heigh
     width = info.width;
     height = info.height;
     return true;
+}
+
+bool hevc_sps_video_signal(const uint8_t *nal, size_t size, VideoSignal &out) {
+    HevcSpsInfo info;
+    VideoSignal signal;
+    if (!parse_hevc_sps(nal, size, info, &signal)) return false;
+    out = signal;
+    return true;
+}
+
+std::vector<uint8_t> hevc_hdr_sei(const avb_hdr_metadata &hdr) {
+    std::vector<uint8_t> rbsp;
+    auto u16 = [&](uint32_t v) {
+        rbsp.push_back(static_cast<uint8_t>(v >> 8));
+        rbsp.push_back(static_cast<uint8_t>(v));
+    };
+    auto u32 = [&](uint32_t v) {
+        u16(v >> 16);
+        u16(v & 0xffff);
+    };
+    if (hdr.has_mastering_display) {
+        rbsp.push_back(137); // mastering_display_colour_volume
+        rbsp.push_back(24);
+        // Green, blue, red: the order HEVC lists them in.
+        u16(chromaticity(hdr.green_x));
+        u16(chromaticity(hdr.green_y));
+        u16(chromaticity(hdr.blue_x));
+        u16(chromaticity(hdr.blue_y));
+        u16(chromaticity(hdr.red_x));
+        u16(chromaticity(hdr.red_y));
+        u16(chromaticity(hdr.white_x));
+        u16(chromaticity(hdr.white_y));
+        u32(luminance(hdr.max_luminance));
+        u32(luminance(hdr.min_luminance));
+    }
+    if (hdr.has_content_light_level) {
+        rbsp.push_back(144); // content_light_level_info
+        rbsp.push_back(4);
+        u16(static_cast<uint32_t>(std::clamp(hdr.max_content_light_level, 0, 65535)));
+        u16(static_cast<uint32_t>(std::clamp(hdr.max_frame_average_light_level, 0, 65535)));
+    }
+    if (rbsp.empty()) return {};
+    rbsp.push_back(0x80); // rbsp_trailing_bits
+    // Prefix SEI (type 39), layer 0, temporal id 0.
+    std::vector<uint8_t> nal = {static_cast<uint8_t>(39 << 1), 0x01};
+    append_escaped(nal, rbsp);
+    return nal;
+}
+
+std::vector<int> hevc_sei_payload_types(const uint8_t *nal, size_t size) {
+    std::vector<int> types;
+    if (!nal || size < 3 || nal_type(AVB_VIDEO_CODEC_HEVC, nal, size) != 39) return types;
+    const std::vector<uint8_t> rbsp = nal_to_rbsp(nal + 2, size - 2);
+    size_t pos = 0;
+    // Messages until only the trailing bits (0x80) are left.
+    while (pos < rbsp.size() && !(pos + 1 == rbsp.size() && rbsp[pos] == 0x80)) {
+        int type = 0;
+        while (pos < rbsp.size() && rbsp[pos] == 0xff) type += rbsp[pos++];
+        if (pos >= rbsp.size()) break;
+        type += rbsp[pos++];
+        size_t length = 0;
+        while (pos < rbsp.size() && rbsp[pos] == 0xff) length += rbsp[pos++];
+        if (pos >= rbsp.size()) break;
+        length += rbsp[pos++];
+        if (pos + length > rbsp.size()) break;
+        types.push_back(type);
+        pos += length;
+    }
+    return types;
 }
 
 std::vector<uint8_t> aac_audio_specific_config(int sample_rate, int channels, int object_type) {

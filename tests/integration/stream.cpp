@@ -5,6 +5,8 @@
 
 #include "test.hpp"
 
+#include "avb_bitstream.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -316,6 +318,185 @@ void decode_video(avb_backend backend, const VideoRun &run, const std::vector<ui
   avb_stream_decoder_close(dec);
 }
 
+// HDR10: P010 into HEVC Main 10 with a BT.2020 / PQ signal description and
+// the mastering display and light levels, which every keyframe must carry
+// (the SPS's VUI and SEI), then decoded back. Skipped where the backend has
+// no Main 10 encoder.
+void hdr10_round_trip(avb_backend backend, avb::test::Context &test) {
+  avb_video_stream_encode_params params = avb_video_stream_encode_params_default();
+  params.backend = backend;
+  params.video.hardware_policy = AVB_HARDWARE_PREFER;
+  params.video.width = k_width;
+  params.video.height = k_height;
+  params.video.frame_rate = k_fps;
+  params.video.codec = AVB_VIDEO_CODEC_HEVC;
+  params.video.bitrate = 2000000;
+  params.video.input_format = AVB_PIXEL_FORMAT_BGRA8;
+  params.profile = AVB_VIDEO_PROFILE_HEVC_MAIN10;
+  params.gop_size = 10;
+  params.low_latency = 1;
+  params.bitstream = AVB_BITSTREAM_ANNEXB;
+
+  avb_stream_encoder *enc = nullptr;
+  test.equal(avb_stream_encoder_open_video(&enc, &params), AVB_ERROR_INVALID_ARGUMENT,
+             "Main 10 from 8-bit input is refused");
+  avb_stream_encoder_close(enc);
+  params.video.input_format = AVB_PIXEL_FORMAT_P010;
+  params.video.codec = AVB_VIDEO_CODEC_H264;
+  params.profile = AVB_VIDEO_PROFILE_AUTO;
+  enc = nullptr;
+  test.equal(avb_stream_encoder_open_video(&enc, &params), AVB_ERROR_INVALID_ARGUMENT,
+             "P010 into H.264 is refused");
+  avb_stream_encoder_close(enc);
+
+  // AUTO resolves to Main 10 for P010.
+  params.video.codec = AVB_VIDEO_CODEC_HEVC;
+  params.color_primaries = AVB_COLOR_PRIMARIES_BT2020;
+  params.color_transfer = AVB_COLOR_TRANSFER_PQ;
+  params.color_matrix = AVB_COLOR_MATRIX_BT2020_NCL;
+  params.color_range = AVB_COLOR_RANGE_LIMITED;
+  avb_hdr_metadata &hdr = params.hdr;
+  hdr.has_mastering_display = 1;
+  hdr.red_x = 0.708, hdr.red_y = 0.292;
+  hdr.green_x = 0.170, hdr.green_y = 0.797;
+  hdr.blue_x = 0.131, hdr.blue_y = 0.046;
+  hdr.white_x = 0.3127, hdr.white_y = 0.3290;
+  hdr.max_luminance = 1000.0;
+  hdr.min_luminance = 0.0001;
+  hdr.has_content_light_level = 1;
+  hdr.max_content_light_level = 1000;
+  hdr.max_frame_average_light_level = 400;
+  enc = nullptr;
+  if (avb_stream_encoder_open_video(&enc, &params) != AVB_OK) {
+    std::printf("skip HEVC Main 10: %s\n", stream_error(enc));
+    avb_stream_encoder_close(enc);
+    return;
+  }
+
+  // A grey ramp with a square whose level rises with the frame, in ten bits
+  // at the top of each 16-bit sample.
+  const int cw = k_width / 2, ch = k_height / 2;
+  std::vector<uint16_t> luma((size_t)k_width * k_height), chroma((size_t)cw * ch * 2, 512 << 6);
+  std::vector<Packet> packets;
+  for (int i = 0; i < k_frames; ++i) {
+    for (int y = 0; y < k_height; ++y) {
+      for (int x = 0; x < k_width; ++x) {
+        const bool square = std::abs(x - k_width / 2) < 32 && std::abs(y - k_height / 2) < 32;
+        luma[(size_t)y * k_width + x] = (uint16_t)((square ? 200 + i * 16 : 64 + x * 2) << 6);
+      }
+    }
+    avb_video_frame frame{};
+    frame.width = k_width;
+    frame.height = k_height;
+    frame.format = AVB_PIXEL_FORMAT_P010;
+    frame.memory_type = AVB_VIDEO_MEMORY_CPU;
+    frame.plane_count = 2;
+    frame.plane_data[0] = reinterpret_cast<unsigned char *>(luma.data());
+    frame.plane_stride[0] = k_width * 2;
+    frame.plane_data[1] = reinterpret_cast<unsigned char *>(chroma.data());
+    frame.plane_stride[1] = cw * 4;
+    frame.pts_sec = -1.0;
+    if (avb_stream_encoder_send_video(enc, &frame, i / k_fps) != AVB_OK) {
+      std::fprintf(stderr, "send_video (P010): %s\n", stream_error(enc));
+      test.check(false, "P010 send_video succeeds");
+      break;
+    }
+    drain_packets(enc, packets, test);
+  }
+  finish_encoder(enc, packets, test);
+  avb_stream_info info{};
+  avb_stream_encoder_get_info(enc, &info);
+  std::printf("HEVC Main 10 on hardware device %d\n", (int)info.hardware_device);
+  std::vector<uint8_t> hvcc;
+  if (info.extradata) hvcc.assign(info.extradata, info.extradata + info.extradata_size);
+  avb_stream_encoder_close(enc);
+
+  test.equal(packets.size(), (size_t)k_frames, "one packet per P010 frame");
+  // hvcC: general_profile_idc in byte 1, bitDepthLumaMinus8 in byte 17.
+  test.check(hvcc.size() > 22 && hvcc[0] == 1 && (hvcc[1] & 0x1f) == 2 && (hvcc[17] & 7) == 2,
+             "hvcC declares Main 10 at ten bits");
+
+  int keyframes = 0, described = 0, with_sei = 0;
+  avb::detail::VideoSignal signal;
+  for (const Packet &p : packets) {
+    if (!p.keyframe) continue;
+    ++keyframes;
+    std::vector<avb::detail::NalRef> nals;
+    avb::detail::split_annexb(p.data.data(), p.data.size(), nals);
+    bool mastering = false, light = false;
+    for (const auto &nal : nals) {
+      const int type = avb::detail::nal_type(AVB_VIDEO_CODEC_HEVC, nal.data, nal.size);
+      if (type == 33 && avb::detail::hevc_sps_video_signal(nal.data, nal.size, signal) &&
+          signal.primaries == 9 && signal.transfer == 16 && signal.matrix == 9 &&
+          signal.bit_depth == 10)
+        ++described;
+      for (int t : avb::detail::hevc_sei_payload_types(nal.data, nal.size)) {
+        mastering = mastering || t == 137;
+        light = light || t == 144;
+      }
+    }
+    if (mastering && light) ++with_sei;
+  }
+  std::printf("HDR10: %d keyframes, %d with BT.2020/PQ VUI (last read %d/%d/%d, %d bits), "
+              "%d with mastering + light level SEI\n",
+              keyframes, described, signal.primaries, signal.transfer, signal.matrix,
+              signal.bit_depth, with_sei);
+  test.check(keyframes >= 2, "keyframes every gop");
+  test.equal(described, keyframes, "every keyframe's SPS states BT.2020 / PQ / BT.2020 NCL");
+  test.equal(with_sei, keyframes, "every keyframe carries the mastering display and light levels");
+
+  // The stream decodes, SEI and all.
+  if (backend == AVB_BACKEND_MEDIAFOUNDATION) {
+    // Its stream decoder waits forever for the first picture of a Main 10
+    // stream (with or without the SEI): 10-bit output is not handled there.
+    std::printf("skip HEVC Main 10 decode: the Media Foundation stream decoder takes 8-bit only\n");
+    return;
+  }
+  avb_stream_decode_params dp = avb_stream_decode_params_default();
+  dp.backend = backend;
+  dp.is_video = 1;
+  dp.video_codec = AVB_VIDEO_CODEC_HEVC;
+  dp.video_format = AVB_PIXEL_FORMAT_BGRA8;
+  dp.hardware_policy = AVB_HARDWARE_PREFER;
+  dp.low_latency = 1;
+  avb_stream_decoder *dec = nullptr;
+  if (avb_stream_decoder_open(&dec, &dp) != AVB_OK) {
+    std::printf("skip HEVC decode: %s\n", stream_error(dec));
+    avb_stream_decoder_close(dec);
+    return;
+  }
+  int frames = 0;
+  auto take = [&]() {
+    for (;;) {
+      avb_video_frame frame{};
+      const avb_result r = avb_stream_decoder_receive_video_frame(dec, &frame);
+      if (r != AVB_OK) return r;
+      ++frames;
+      avb_stream_decoder_release_video_frame(dec, &frame);
+    }
+  };
+  for (const Packet &p : packets) {
+    avb_encoded_packet pkt{};
+    pkt.data = p.data.data();
+    pkt.size = (int)p.data.size();
+    pkt.pts = p.pts;
+    pkt.dts = p.dts;
+    pkt.time_base_num = 1;
+    pkt.time_base_den = 90000;
+    pkt.keyframe = p.keyframe ? 1 : 0;
+    if (avb_stream_decoder_send_packet(dec, &pkt) != AVB_OK) {
+      std::fprintf(stderr, "HEVC send_packet: %s\n", stream_error(dec));
+      break;
+    }
+    take();
+  }
+  avb_stream_decoder_send_packet(dec, nullptr);
+  take();
+  std::printf("HDR10: %d of %zu frames decoded\n", frames, packets.size());
+  test.equal((size_t)frames, packets.size(), "every HDR10 packet decodes");
+  avb_stream_decoder_close(dec);
+}
+
 void audio_round_trip(avb_backend backend, avb_audio_codec codec, avb::test::Context &test) {
   const char *name = avb_audio_codec_name(codec);
   const int rate = 48000, channels = 2;
@@ -452,6 +633,9 @@ int main(int argc, char **argv) {
   test.section("H.264 decode with reordering");
   decode_video(backend, annexb, nullptr, 0, test, "reorder", AVB_HARDWARE_DISABLED, 0);
   decode_video(backend, annexb, nullptr, 0, test, "reorder-hardware", AVB_HARDWARE_PREFER, 0);
+
+  test.section("HEVC Main 10 HDR10");
+  hdr10_round_trip(backend, test);
 
   test.section("AAC round trip");
   audio_round_trip(backend, AVB_AUDIO_CODEC_AAC, test);

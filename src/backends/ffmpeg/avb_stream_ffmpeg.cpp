@@ -25,8 +25,34 @@ AVPixelFormat av_pixel_format(avb_pixel_format format) {
         case AVB_PIXEL_FORMAT_RGBA8: return AV_PIX_FMT_RGBA;
         case AVB_PIXEL_FORMAT_NV12:  return AV_PIX_FMT_NV12;
         case AVB_PIXEL_FORMAT_I420:  return AV_PIX_FMT_YUV420P;
+        case AVB_PIXEL_FORMAT_P010:  return AV_PIX_FMT_P010LE;
         default:                     return AV_PIX_FMT_BGRA;
     }
+}
+
+// The parameters' video signal description over the size-based guess the
+// encoder is set up with otherwise.
+void apply_color(AVCodecContext *ctx, const avb_video_stream_encode_params &p) {
+    switch (p.color_primaries) {
+        case AVB_COLOR_PRIMARIES_BT709: ctx->color_primaries = AVCOL_PRI_BT709; break;
+        case AVB_COLOR_PRIMARIES_BT601: ctx->color_primaries = AVCOL_PRI_SMPTE170M; break;
+        case AVB_COLOR_PRIMARIES_BT2020: ctx->color_primaries = AVCOL_PRI_BT2020; break;
+        default: break;
+    }
+    switch (p.color_transfer) {
+        case AVB_COLOR_TRANSFER_SDR: ctx->color_trc = AVCOL_TRC_BT709; break;
+        case AVB_COLOR_TRANSFER_PQ: ctx->color_trc = AVCOL_TRC_SMPTE2084; break;
+        case AVB_COLOR_TRANSFER_HLG: ctx->color_trc = AVCOL_TRC_ARIB_STD_B67; break;
+        default: break;
+    }
+    switch (p.color_matrix) {
+        case AVB_COLOR_MATRIX_BT709: ctx->colorspace = AVCOL_SPC_BT709; break;
+        case AVB_COLOR_MATRIX_BT601: ctx->colorspace = AVCOL_SPC_SMPTE170M; break;
+        case AVB_COLOR_MATRIX_BT2020_NCL: ctx->colorspace = AVCOL_SPC_BT2020_NCL; break;
+        default: break;
+    }
+    if (p.color_range == AVB_COLOR_RANGE_LIMITED) ctx->color_range = AVCOL_RANGE_MPEG;
+    else if (p.color_range == AVB_COLOR_RANGE_FULL) ctx->color_range = AVCOL_RANGE_JPEG;
 }
 
 struct HwEncoder {
@@ -75,6 +101,7 @@ const char *profile_name(const char *encoder, avb_video_profile profile) {
         case AVB_VIDEO_PROFILE_H264_MAIN: return "main";
         case AVB_VIDEO_PROFILE_H264_HIGH: return "high";
         case AVB_VIDEO_PROFILE_HEVC_MAIN: return "main";
+        case AVB_VIDEO_PROFILE_HEVC_MAIN10: return "main10";
         default: return nullptr;
     }
 }
@@ -158,7 +185,10 @@ avb_result AvbStreamEncoderFFmpeg::open_video(const AvbStreamVideoEncodeConfig &
     m_src_fmt = av_pixel_format(v.input_format);
     const AVCodecID id = video_codec_id(v.codec);
     const AVRational fps = m_ff.av_d2q(v.frame_rate, 1000000);
-    const bool bt709 = avb::detail::use_bt709(v.width, v.height);
+    const bool bt709 = p.color_matrix == AVB_COLOR_MATRIX_BT709 ? true
+                     : p.color_matrix == AVB_COLOR_MATRIX_BT601 ? false
+                     : avb::detail::use_bt709(v.width, v.height);
+    const bool ten_bit = v.input_format == AVB_PIXEL_FORMAT_P010;
 
     struct Candidate {
         const AVCodec *codec;
@@ -199,7 +229,8 @@ avb_result AvbStreamEncoderFFmpeg::open_video(const AvbStreamVideoEncodeConfig &
         }
         m_ctx->width = v.width;
         m_ctx->height = v.height;
-        m_ctx->pix_fmt = nv12 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
+        m_ctx->pix_fmt = ten_bit ? (nv12 ? AV_PIX_FMT_P010LE : AV_PIX_FMT_YUV420P10LE)
+                                 : (nv12 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P);
         m_ctx->time_base = AVRational{1, AVB_STREAM_VIDEO_TIMESCALE};
         m_ctx->framerate = fps;
         m_ctx->bit_rate = v.bitrate;
@@ -207,6 +238,7 @@ avb_result AvbStreamEncoderFFmpeg::open_video(const AvbStreamVideoEncodeConfig &
         m_ctx->colorspace = bt709 ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M;
         m_ctx->color_primaries = bt709 ? AVCOL_PRI_BT709 : AVCOL_PRI_SMPTE170M;
         m_ctx->color_trc = bt709 ? AVCOL_TRC_BT709 : AVCOL_TRC_SMPTE170M;
+        apply_color(m_ctx, p);
         if (p.gop_size > 0) m_ctx->gop_size = p.gop_size;
         if (p.max_b_frames >= 0) m_ctx->max_b_frames = p.max_b_frames;
         if (p.low_latency) m_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
@@ -279,6 +311,8 @@ avb_result AvbStreamEncoderFFmpeg::open_video(const AvbStreamVideoEncodeConfig &
     m_frame->height = v.height;
     m_frame->color_range = m_ctx->color_range;
     m_frame->colorspace = m_ctx->colorspace;
+    m_frame->color_primaries = m_ctx->color_primaries;
+    m_frame->color_trc = m_ctx->color_trc;
     int ret = m_ff.av_frame_get_buffer(m_frame, 0);
     if (ret < 0) {
         set_ff_error("av_frame_get_buffer (video)", ret);

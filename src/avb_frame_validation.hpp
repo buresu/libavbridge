@@ -45,6 +45,11 @@ inline const char *prepare_video_frame(const avb_video_encode_params &video,
             row_bytes[0] = width;
             row_bytes[1] = ((width + 1) / 2) * 2;
             break;
+        case AVB_PIXEL_FORMAT_P010:
+            planes = 2;
+            row_bytes[0] = width * 2;
+            row_bytes[1] = ((width + 1) / 2) * 4;
+            break;
         case AVB_PIXEL_FORMAT_I420:
             planes = 3;
             row_bytes[0] = width;

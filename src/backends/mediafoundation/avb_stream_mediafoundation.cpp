@@ -330,11 +330,55 @@ UINT32 mf_profile(avb_video_codec codec, avb_video_profile profile) {
                 case AVB_VIDEO_PROFILE_H264_HIGH: return eAVEncH264VProfile_High;
                 default: return eAVEncH264VProfile_Main;
             }
-        case AVB_VIDEO_CODEC_HEVC: return eAVEncH265VProfile_Main_420_8;
+        case AVB_VIDEO_CODEC_HEVC:
+            return profile == AVB_VIDEO_PROFILE_HEVC_MAIN10 ? eAVEncH265VProfile_Main_420_10
+                                                            : eAVEncH265VProfile_Main_420_8;
         case AVB_VIDEO_CODEC_VP9: return eAVEncVP9VProfile_420_8;
         case AVB_VIDEO_CODEC_AV1: return eAVEncAV1VProfile_Main_420_8;
         default: return 0;
     }
+}
+
+// The stream's video signal description, on a media type: the encoder
+// writes the output type's into the VUI. Only what the parameters state.
+void set_color_attributes(IMFMediaType *type, const avb_video_stream_encode_params &p) {
+    switch (p.color_primaries) {
+        case AVB_COLOR_PRIMARIES_BT709: type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709); break;
+        case AVB_COLOR_PRIMARIES_BT601: type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_SMPTE170M); break;
+        case AVB_COLOR_PRIMARIES_BT2020: type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020); break;
+        default: break;
+    }
+    switch (p.color_transfer) {
+        case AVB_COLOR_TRANSFER_SDR: type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709); break;
+        case AVB_COLOR_TRANSFER_PQ: type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084); break;
+        case AVB_COLOR_TRANSFER_HLG: type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_HLG); break;
+        default: break;
+    }
+    switch (p.color_matrix) {
+        case AVB_COLOR_MATRIX_BT709: type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709); break;
+        case AVB_COLOR_MATRIX_BT601: type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601); break;
+        case AVB_COLOR_MATRIX_BT2020_NCL: type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10); break;
+        default: break;
+    }
+    if (p.color_range == AVB_COLOR_RANGE_LIMITED)
+        type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+    else if (p.color_range == AVB_COLOR_RANGE_FULL)
+        type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255);
+}
+
+// A CPU P010 frame packed for an MFT: both planes at the luma stride of an
+// even width (the chroma row's length), chroma right after luma.
+void pack_p010(const avb_video_frame &frame, std::vector<uint8_t> &out) {
+    const int w = frame.width, h = frame.height;
+    const size_t stride = (size_t)((w + 1) / 2) * 4;
+    const int chroma_rows = (h + 1) / 2;
+    out.assign(stride * ((size_t)h + chroma_rows), 0);
+    for (int y = 0; y < h; ++y)
+        std::memcpy(out.data() + y * stride, frame.plane_data[0] + (size_t)y * frame.plane_stride[0],
+                    (size_t)w * 2);
+    uint8_t *chroma = out.data() + stride * h;
+    for (int y = 0; y < chroma_rows; ++y)
+        std::memcpy(chroma + y * stride, frame.plane_data[1] + (size_t)y * frame.plane_stride[1], stride);
 }
 
 // The 12 bytes HEAACWAVEINFO adds after WAVEFORMATEX: raw payload, profile
@@ -357,6 +401,7 @@ struct AvbStreamEncoderMediaFoundation::Impl {
     AvbStreamAudioEncodeConfig audio;
     UINT32 fps_num = 30, fps_den = 1;
     bool input_nv12 = true;
+    bool p010 = false; // CPU P010 in, for HEVC Main 10
     bool bt709 = false;
     bool flushing = false;
     int64_t audio_samples = 0;
@@ -409,7 +454,10 @@ avb_result AvbStreamEncoderMediaFoundation::open_video(const AvbStreamVideoEncod
     }
     MFAverageTimePerFrameToFrameRate(seconds_to_hns(1.0 / v.frame_rate), &m.fps_num, &m.fps_den);
     if (m.fps_num == 0 || m.fps_den == 0) { m.fps_num = 30; m.fps_den = 1; }
-    m.bt709 = avb::detail::use_bt709(v.width, v.height);
+    m.bt709 = p.color_matrix == AVB_COLOR_MATRIX_BT709 ? true
+            : p.color_matrix == AVB_COLOR_MATRIX_BT601 ? false
+            : avb::detail::use_bt709(v.width, v.height);
+    m.p010 = !external && v.input_format == AVB_PIXEL_FORMAT_P010;
 
     const UINT32 w = (UINT32)v.width, h = (UINT32)v.height;
     std::string failure;
@@ -456,32 +504,37 @@ avb_result AvbStreamEncoderMediaFoundation::open_video(const AvbStreamVideoEncod
             MFSetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, w, h);
             MFSetAttributeRatio(type.Get(), MF_MT_FRAME_RATE, m.fps_num, m.fps_den);
             MFSetAttributeRatio(type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+            set_color_attributes(type.Get(), p);
         };
         ComPtr<IMFMediaType> in_type;
         MFCreateMediaType(&in_type);
         in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+        in_type->SetGUID(MF_MT_SUBTYPE, m.p010 ? MFVideoFormat_P010 : MFVideoFormat_NV12);
         in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, w, h);
         MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, m.fps_num, m.fps_den);
         MFSetAttributeRatio(in_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-        in_type->SetUINT32(MF_MT_DEFAULT_STRIDE, w);
+        in_type->SetUINT32(MF_MT_DEFAULT_STRIDE, m.p010 ? (w + 1) / 2 * 4 : w);
         in_type->SetUINT32(MF_MT_YUV_MATRIX, m.bt709 ? MFVideoTransferMatrix_BT709
                                                      : MFVideoTransferMatrix_BT601);
         in_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+        set_color_attributes(in_type.Get(), p);
 
         const UINT32 profile = mf_profile(v.codec, p.profile);
         bool nv12 = true;
+        // P010 has no 8-bit stand-in: the MFT takes it as it is or not at all.
+        auto select_input = [&]() -> HRESULT {
+            if (m.p010) return transform->SetInputType(0, in_type.Get(), 0);
+            return mf_encode_select_video_input_type(transform, in_type.Get(), w, h,
+                                                     m.fps_num, m.fps_den, &nv12);
+        };
         auto set_types = [&](UINT32 prof) -> HRESULT {
             ComPtr<IMFMediaType> out_type;
             make_output(prof, out_type);
             HRESULT r = mf_encode_select_video_output_type(transform, out_type.Get(), subtype,
                                                            w, h, m.fps_num, m.fps_den);
-            if (SUCCEEDED(r))
-                return mf_encode_select_video_input_type(transform, in_type.Get(), w, h,
-                                                         m.fps_num, m.fps_den, &nv12);
-            r = mf_encode_select_video_input_type(transform, in_type.Get(), w, h,
-                                                  m.fps_num, m.fps_den, &nv12);
+            if (SUCCEEDED(r)) return select_input();
+            r = select_input();
             if (FAILED(r)) return r;
             return mf_encode_select_video_output_type(transform, out_type.Get(), subtype,
                                                       w, h, m.fps_num, m.fps_den);
@@ -635,7 +688,8 @@ avb_result AvbStreamEncoderMediaFoundation::send_video(const avb_video_frame &fr
         if (SUCCEEDED(hr)) hr = MFCreateSample(&sample);
         if (SUCCEEDED(hr)) hr = sample->AddBuffer(buffer.Get());
     } else {
-        avb::detail::convert_to_yuv420(frame, m.input_nv12, m.bt709, m.stage);
+        if (m.p010) pack_p010(frame, m.stage);
+        else avb::detail::convert_to_yuv420(frame, m.input_nv12, m.bt709, m.stage);
         hr = memory_sample(m.stage.data(), m.stage.size(), sample);
     }
     if (FAILED(hr)) {

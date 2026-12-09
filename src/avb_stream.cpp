@@ -31,10 +31,19 @@ bool valid_profile(avb_video_codec codec, avb_video_profile profile) {
         case AVB_VIDEO_PROFILE_H264_HIGH:
             return codec == AVB_VIDEO_CODEC_H264;
         case AVB_VIDEO_PROFILE_HEVC_MAIN:
+        case AVB_VIDEO_PROFILE_HEVC_MAIN10:
             return codec == AVB_VIDEO_CODEC_HEVC;
         default:
             return false;
     }
+}
+
+bool packet_has_sei(const std::vector<NalRef> &nals, int payload_type) {
+    for (const NalRef &nal : nals) {
+        for (int type : avb::detail::hevc_sei_payload_types(nal.data, nal.size))
+            if (type == payload_type) return true;
+    }
+    return false;
 }
 
 bool packet_has_kind(avb_video_codec codec, const std::vector<NalRef> &nals, ParamSetKind kind) {
@@ -67,6 +76,8 @@ struct avb_stream_encoder {
 
     ParamSets params;
     std::vector<uint8_t> extradata;
+    // HEVC: the HDR metadata's SEI, put on every keyframe that lacks it.
+    std::vector<uint8_t> hdr_sei;
     AvbStreamEncodedPacket packet;
     std::vector<uint8_t> out_data;
     std::vector<NalRef> nals;
@@ -222,13 +233,27 @@ avb_result avb_stream_encoder_open_video(avb_stream_encoder **out,
     if (v.input_memory == AVB_VIDEO_MEMORY_CPU) {
         if (v.input_format == AVB_PIXEL_FORMAT_UNKNOWN) v.input_format = AVB_PIXEL_FORMAT_BGRA8;
         if (v.input_format != AVB_PIXEL_FORMAT_BGRA8 && v.input_format != AVB_PIXEL_FORMAT_RGBA8 &&
-            v.input_format != AVB_PIXEL_FORMAT_NV12 && v.input_format != AVB_PIXEL_FORMAT_I420) {
-            enc->set_error("Elementary-stream video input must be BGRA8, RGBA8, NV12 or I420.");
+            v.input_format != AVB_PIXEL_FORMAT_NV12 && v.input_format != AVB_PIXEL_FORMAT_I420 &&
+            v.input_format != AVB_PIXEL_FORMAT_P010) {
+            enc->set_error("Elementary-stream video input must be BGRA8, RGBA8, NV12, I420 or P010.");
             return AVB_ERROR_INVALID_ARGUMENT;
         }
     }
     if (!valid_profile(v.codec, p.profile)) {
         enc->set_error("The requested profile does not belong to the selected codec.");
+        return AVB_ERROR_INVALID_ARGUMENT;
+    }
+    // Ten bits in, ten bits coded: P010 is HEVC Main 10's input and nothing
+    // else's, and Main 10 takes nothing but P010.
+    const bool p010 = v.input_memory == AVB_VIDEO_MEMORY_CPU && v.input_format == AVB_PIXEL_FORMAT_P010;
+    if (p010 && p.profile == AVB_VIDEO_PROFILE_AUTO && v.codec == AVB_VIDEO_CODEC_HEVC)
+        p.profile = AVB_VIDEO_PROFILE_HEVC_MAIN10;
+    if (p010 != (p.profile == AVB_VIDEO_PROFILE_HEVC_MAIN10)) {
+        enc->set_error("HEVC Main 10 is encoded from CPU P010 frames, and P010 only to HEVC Main 10.");
+        return AVB_ERROR_INVALID_ARGUMENT;
+    }
+    if (p010 && enc->backend != AVB_BACKEND_MEDIAFOUNDATION && enc->backend != AVB_BACKEND_FFMPEG) {
+        enc->set_error("Only the Media Foundation and FFmpeg backends encode HEVC Main 10.");
         return AVB_ERROR_INVALID_ARGUMENT;
     }
     if (p.gop_size < 0) p.gop_size = 0;
@@ -242,6 +267,7 @@ avb_result avb_stream_encoder_open_video(avb_stream_encoder **out,
     }
     enc->video.params = p;
     enc->params.set_codec(v.codec);
+    if (v.codec == AVB_VIDEO_CODEC_HEVC) enc->hdr_sei = avb::detail::hevc_hdr_sei(p.hdr);
 
     result = enc->impl->open_video(enc->video);
     if (result != AVB_OK) {
@@ -440,20 +466,29 @@ avb_result avb_stream_encoder_receive_packet(avb_stream_encoder *enc, avb_encode
                 else avb::detail::append_annexb(enc->out_data, nal, n);
             };
             enc->out_data.clear();
-            if (p.repeat_parameter_sets && keyframe &&
-                !packet_has_kind(codec, enc->nals, ParamSetKind::sps) && enc->params.complete()) {
-                // Parameter sets go after an access unit delimiter, before the slices.
-                size_t first = 0;
-                const int aud = codec == AVB_VIDEO_CODEC_HEVC ? 35 : 9;
-                if (avb::detail::nal_type(codec, enc->nals[0].data, enc->nals[0].size) == aud) {
-                    append(enc->nals[0].data, enc->nals[0].size);
-                    first = 1;
-                }
+            const bool add_params = p.repeat_parameter_sets && keyframe &&
+                !packet_has_kind(codec, enc->nals, ParamSetKind::sps) && enc->params.complete();
+            // An encoder that wrote the HDR messages itself keeps its own.
+            bool add_sei = keyframe && !enc->hdr_sei.empty() &&
+                !packet_has_sei(enc->nals, 137) && !packet_has_sei(enc->nals, 144);
+            // Parameter sets go after an access unit delimiter, the SEI after
+            // them, both before the slices.
+            size_t first = 0;
+            const int aud = codec == AVB_VIDEO_CODEC_HEVC ? 35 : 9;
+            if (avb::detail::nal_type(codec, enc->nals[0].data, enc->nals[0].size) == aud) {
+                append(enc->nals[0].data, enc->nals[0].size);
+                first = 1;
+            }
+            if (add_params)
                 for (const auto *nal : enc->params.all()) append(nal->data(), nal->size());
-                for (size_t i = first; i < enc->nals.size(); ++i)
-                    append(enc->nals[i].data, enc->nals[i].size);
-            } else {
-                for (const NalRef &nal : enc->nals) append(nal.data, nal.size);
+            for (size_t i = first; i < enc->nals.size(); ++i) {
+                const NalRef &nal = enc->nals[i];
+                if (add_sei &&
+                    avb::detail::is_vcl_nal(codec, avb::detail::nal_type(codec, nal.data, nal.size))) {
+                    append(enc->hdr_sei.data(), enc->hdr_sei.size());
+                    add_sei = false;
+                }
+                append(nal.data, nal.size);
             }
             if (changed || enc->extradata.empty()) enc->refresh_extradata();
             data = enc->out_data.data();

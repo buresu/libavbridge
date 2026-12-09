@@ -86,6 +86,28 @@ private:
 bool h264_sps_dimensions(const uint8_t *nal, size_t size, int &width, int &height);
 bool hevc_sps_dimensions(const uint8_t *nal, size_t size, int &width, int &height);
 
+// What an SPS's VUI says the samples mean, as ITU-T H.273 code points
+// (colour_primaries, transfer_characteristics, matrix_coeffs); 2 is
+// "unspecified", also what a stream without the description states.
+struct VideoSignal {
+    int primaries = 2;
+    int transfer = 2;
+    int matrix = 2;
+    bool full_range = false;
+    int bit_depth = 8; // luma
+};
+// The HEVC SPS NAL (header included) parsed through to its VUI. False when
+// it cannot be read.
+bool hevc_sps_video_signal(const uint8_t *nal, size_t size, VideoSignal &out);
+
+// An HEVC prefix SEI NAL unit (header included, emulation prevention
+// applied) with a mastering display colour volume message and/or a content
+// light level one, as `hdr` asks for; empty when it asks for neither.
+std::vector<uint8_t> hevc_hdr_sei(const avb_hdr_metadata &hdr);
+// The payload types of the messages in an HEVC prefix SEI NAL; empty for
+// any other NAL.
+std::vector<int> hevc_sei_payload_types(const uint8_t *nal, size_t size);
+
 // AAC-LC AudioSpecificConfig for a sample rate / channel count.
 std::vector<uint8_t> aac_audio_specific_config(int sample_rate, int channels,
                                                int object_type = 2);
