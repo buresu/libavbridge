@@ -867,9 +867,20 @@ avb_result AvbStreamDecoderAVFoundation::receive_video(avb_video_frame &out) {
     CVPixelBufferRef pb = decoded.image;
     const int w = (int)CVPixelBufferGetWidth(pb);
     const int h = (int)CVPixelBufferGetHeight(pb);
-    CFTypeRef matrix = CVBufferGetAttachment(pb, kCVImageBufferYCbCrMatrixKey, nullptr);
+    // Copy where it exists: the Get variant is deprecated from macOS 12.
+    CFTypeRef matrix = nullptr;
+    if (@available(macOS 12.0, iOS 15.0, tvOS 15.0, *)) {
+        matrix = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nullptr);
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        matrix = CVBufferGetAttachment(pb, kCVImageBufferYCbCrMatrixKey, nullptr);
+#pragma clang diagnostic pop
+        if (matrix) CFRetain(matrix);
+    }
     const bool bt709 = matrix ? CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)
                               : avb::detail::use_bt709(w, h);
+    if (matrix) CFRelease(matrix);
     const OSType type = CVPixelBufferGetPixelFormatType(pb);
     const bool full = type == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
                       type == kCVPixelFormatType_420YpCbCr8PlanarFullRange;
