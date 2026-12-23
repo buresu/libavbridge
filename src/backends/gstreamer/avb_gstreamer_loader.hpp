@@ -27,6 +27,8 @@ struct AvbGstFuncs {
     guint64 (*gst_util_uint64_scale_round)(guint64, guint64, guint64);
     void (*gst_util_double_to_fraction)(gdouble, gint *, gint *);
     GstElement *(*gst_element_factory_make)(const gchar *, const gchar *);
+    GstElementFactory *(*gst_element_factory_find)(const gchar *);
+    guint (*gst_plugin_feature_get_rank)(GstPluginFeature *);
     GstElement *(*gst_parse_bin_from_description)(const gchar *, gboolean, GError **);
     GstStateChangeReturn (*gst_element_set_state)(GstElement *, GstState);
     GstStateChangeReturn (*gst_element_get_state)(GstElement *, GstState *, GstState *, GstClockTime);

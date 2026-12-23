@@ -37,6 +37,16 @@ bool element_exists(AvbGstFuncs &gst, const char *name) {
     return true;
 }
 
+// Whether decodebin may pick the element: installed, and not ranked out
+// (GST_PLUGIN_FEATURE_RANK=<name>:NONE).
+bool autoplugged(AvbGstFuncs &gst, const char *name) {
+    GstElementFactory *factory = gst.gst_element_factory_find(name);
+    if (!factory) return false;
+    const guint rank = gst.gst_plugin_feature_get_rank((GstPluginFeature *)factory);
+    gst.gst_object_unref(factory);
+    return rank > GST_RANK_NONE;
+}
+
 struct VideoEncoderChoice {
     const char *probe;
     std::string chain;              // pre-elements + "<encoder> name=enc ..."
@@ -638,8 +648,14 @@ avb_result AvbStreamDecoderGStreamer::open(const AvbStreamDecodeConfig &config) 
             m_last_error = "No software GStreamer decoder is installed for the requested codec.";
             return AVB_ERROR_OPEN_FAILED;
         }
+        // Jetson's decoder outputs NVMM memory, which videoconvert does not
+        // take; nvvidconv copies it out. A software decoder's frames, should
+        // decodebin fall back on one, go through it too.
+        std::string to_cpu;
+        if (!software && autoplugged(m_gst, "nvv4l2decoder") && element_exists(m_gst, "nvvidconv"))
+            to_cpu = "nvvidconv ! video/x-raw,format={NV12,I420} ! ";
         m_description = "appsrc name=src format=time is-live=true do-timestamp=false max-bytes=0 ! " +
-                        parse + decoder + " ! videoconvert ! video/x-raw,format=" +
+                        parse + decoder + " ! " + to_cpu + "videoconvert ! video/x-raw,format=" +
                         raw_video_format(p.video_format) + " ! appsink name=sink sync=false";
     } else {
         if (p.audio_codec == AVB_AUDIO_CODEC_OPUS) {
@@ -696,8 +712,19 @@ GstSample *AvbStreamDecoderGStreamer::next_sample(avb_result &result) {
         result = AVB_ERROR_DECODE_FAILED;
         return nullptr;
     }
+    // Draining, wait for what is left: a hardware decoder can take longer to
+    // start than the whole stream took to send. Bounded, should the end never
+    // come, and an error on the way ends it.
     bool eos = false;
     GstSample *sample = m_pipe->pull(m_draining ? 100 * GST_MSECOND : 0, eos);
+    for (int tries = 1; m_draining && !sample && !eos && tries < 50; ++tries) {
+        if (m_pipe->bus_error(error)) {
+            m_last_error = error;
+            result = AVB_ERROR_DECODE_FAILED;
+            return nullptr;
+        }
+        sample = m_pipe->pull(100 * GST_MSECOND, eos);
+    }
     if (!sample) {
         if (eos) m_eos = true;
         result = eos ? AVB_ERROR_EOF : AVB_ERROR_AGAIN;

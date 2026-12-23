@@ -61,6 +61,8 @@ bool avb_gst_load(AvbGstFuncs &out_funcs, char *err_buf, int err_buf_size) {
     LOAD_SYM(g_handle_gst, out_funcs, gst_util_double_to_fraction);
     LOAD_SYM(g_handle_gst, out_funcs, gst_util_uint64_scale_round);
     LOAD_SYM(g_handle_gst, out_funcs, gst_element_factory_make);
+    LOAD_SYM(g_handle_gst, out_funcs, gst_element_factory_find);
+    LOAD_SYM(g_handle_gst, out_funcs, gst_plugin_feature_get_rank);
     LOAD_SYM(g_handle_gst, out_funcs, gst_parse_bin_from_description);
     LOAD_SYM(g_handle_gst, out_funcs, gst_element_set_state);
     LOAD_SYM(g_handle_gst, out_funcs, gst_element_get_state);
