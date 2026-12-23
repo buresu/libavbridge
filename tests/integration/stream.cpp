@@ -515,9 +515,13 @@ void audio_round_trip(avb_backend backend, avb_audio_codec codec, avb::test::Con
   std::vector<Packet> packets;
   std::vector<float> chunk((size_t)480 * channels);
   int64_t written = 0;
+  const int64_t onset = 9600;
   for (int block = 0; block < 100; ++block) {
     for (int i = 0; i < 480; ++i) {
-      const float s = 0.5f * (float)std::sin(2.0 * k_pi * 440.0 * (double)(written + i) / rate);
+      // Silence, then a sine: where it starts says where the packets lie.
+      const float s = written + i < onset
+                          ? 0.0f
+                          : 0.5f * (float)std::sin(2.0 * k_pi * 440.0 * (double)(written + i) / rate);
       chunk[(size_t)i * channels] = chunk[(size_t)i * channels + 1] = s;
     }
     if (avb_stream_encoder_send_audio_f32(enc, chunk.data(), 480, block == 0 ? 0.0 : -1.0) != AVB_OK) {
@@ -555,6 +559,7 @@ void audio_round_trip(avb_backend backend, avb_audio_codec codec, avb::test::Con
     return;
   }
   int64_t decoded = 0;
+  int64_t loud = -1; // the first decoded sample that is not silence
   double energy = 0.0;
   std::vector<float> out((size_t)4096 * channels);
   auto take = [&]() {
@@ -563,7 +568,10 @@ void audio_round_trip(avb_backend backend, avb_audio_codec codec, avb::test::Con
       double pts = 0.0;
       const avb_result r = avb_stream_decoder_receive_audio_f32(dec, out.data(), 4096, &frames, &pts);
       if (r != AVB_OK) return r;
-      for (int i = 0; i < frames * channels; ++i) energy += (double)out[i] * out[i];
+      for (int i = 0; i < frames * channels; ++i) {
+        energy += (double)out[i] * out[i];
+        if (loud < 0 && std::fabs(out[i]) > 0.25f) loud = decoded + i / channels;
+      }
       decoded += frames;
     }
   };
@@ -589,6 +597,15 @@ void audio_round_trip(avb_backend backend, avb_audio_codec codec, avb::test::Con
               (long long)written, rms);
   test.check(decoded >= written - 2048 && decoded <= written + 4096, "decoded length matches the input");
   test.check(rms > 0.2 && rms < 0.5, "decoded sine keeps its level");
+  // The timestamps account for the encoder's priming. Opus is left out: its
+  // decoder drops the pre-skip itself.
+  if (codec == AVB_AUDIO_CODEC_AAC && !packets.empty()) {
+    const int64_t at = packets.front().pts + loud;
+    std::printf("%s: first packet at %lld, delay %d, sine at %lld of %lld\n", name,
+                (long long)packets.front().pts, info.encoder_delay, (long long)at, (long long)onset);
+    test.equal(packets.front().pts, (int64_t)-info.encoder_delay, "the first packet starts before 0 by the delay");
+    test.check(std::llabs(at - onset) < 256, "the sound is where the input had it");
+  }
   avb_stream_decoder_close(dec);
 }
 

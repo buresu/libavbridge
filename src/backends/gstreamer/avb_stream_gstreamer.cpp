@@ -405,6 +405,9 @@ avb_result AvbStreamEncoderGStreamer::open_audio(const AvbStreamAudioEncodeConfi
     const std::string src_caps = strf(
         "audio/x-raw,format=F32LE,layout=interleaved,rate=%d,channels=%d", a.sample_rate, a.channels);
     const char *aac[] = {"fdkaacenc", "avenc_aac", "voaacenc"};
+    // The elements stamp their first packet with the first sample's time and do
+    // not say how many samples of priming it starts with.
+    const int aac_delay[] = {2048, 1024, 1600};
     const char *opus[] = {"opusenc"};
     const bool is_opus = a.codec == AVB_AUDIO_CODEC_OPUS;
     const char **names = is_opus ? opus : aac;
@@ -423,6 +426,7 @@ avb_result AvbStreamEncoderGStreamer::open_audio(const AvbStreamAudioEncodeConfi
         if (m_pipe->start(description, src_caps, error)) {
             m_bitrate_property = "bitrate";
             m_bitrate_kbps = false;
+            m_output.encoder_delay = is_opus ? 0 : aac_delay[i];
             m_last_error.clear();
             return AVB_OK;
         }
@@ -525,6 +529,11 @@ avb_result AvbStreamEncoderGStreamer::receive(AvbStreamEncodedPacket &out) {
     out.pts = stream_ticks(m_gst, segment, GST_BUFFER_PTS(buf), timescale);
     out.dts = stream_ticks(m_gst, segment, GST_BUFFER_DTS(buf), timescale);
     out.duration = clock_to_ticks(m_gst, GST_BUFFER_DURATION(buf), timescale);
+    if (!m_is_video) {
+        // Input timeline: the first packets start before 0 by the priming.
+        if (out.pts != -1) out.pts -= m_output.encoder_delay;
+        if (out.dts != -1) out.dts -= m_output.encoder_delay;
+    }
     out.keyframe = !GST_BUFFER_FLAG_IS_SET(buf, GST_BUFFER_FLAG_DELTA_UNIT);
     m_gst.gst_mini_object_unref((GstMiniObject *)sample);
     return AVB_OK;
