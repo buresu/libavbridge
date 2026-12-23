@@ -28,6 +28,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 
 using Microsoft::WRL::ComPtr;
 
@@ -103,6 +104,61 @@ HRESULT for_each_mft(const GUID &category, const MFT_REGISTER_TYPE_INFO *input,
     return hr;
 }
 
+// What a decoded picture's planes and colours are read by.
+struct VideoFormat {
+    int coded_width = 0, coded_height = 0;
+    int width = 0, height = 0;
+    int stride = 0;
+    bool bt709 = false;
+    bool full_range = false;
+};
+
+// Replaces a sample on a D3D11 surface with a copy on a texture of its own, so
+// that the surface goes back to the MFT it came from. Others stay as they are.
+HRESULT detach_surface(ComPtr<IMFSample> &sample) {
+    DWORD count = 0;
+    ComPtr<IMFMediaBuffer> raw;
+    ComPtr<IMFDXGIBuffer> dxgi;
+    if (FAILED(sample->GetBufferCount(&count)) || count != 1 ||
+        FAILED(sample->GetBufferByIndex(0, &raw)) || FAILED(raw.As(&dxgi)))
+        return S_OK;
+
+    ComPtr<ID3D11Texture2D> surface, texture;
+    UINT subresource = 0;
+    HRESULT hr = dxgi->GetResource(IID_PPV_ARGS(&surface));
+    if (SUCCEEDED(hr)) hr = dxgi->GetSubresourceIndex(&subresource);
+    if (FAILED(hr)) return hr;
+    D3D11_TEXTURE2D_DESC desc{};
+    surface->GetDesc(&desc);
+    subresource %= desc.MipLevels * desc.ArraySize;
+    desc.ArraySize = 1;
+    desc.BindFlags &= ~(UINT)D3D11_BIND_DECODER;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    surface->GetDevice(&device);
+    hr = device->CreateTexture2D(&desc, nullptr, &texture);
+    if (FAILED(hr)) return hr;
+    device->GetImmediateContext(&context);
+    context->CopySubresourceRegion(texture.Get(), 0, 0, 0, 0, surface.Get(), subresource, nullptr);
+
+    ComPtr<IMFMediaBuffer> buffer;
+    ComPtr<IMFSample> copy;
+    hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), texture.Get(), 0, FALSE, &buffer);
+    ComPtr<IMF2DBuffer> planes;
+    DWORD length = 0;
+    if (SUCCEEDED(hr) && SUCCEEDED(buffer.As(&planes)) && SUCCEEDED(planes->GetContiguousLength(&length)))
+        hr = buffer->SetCurrentLength(length);
+    if (SUCCEEDED(hr)) hr = MFCreateSample(&copy);
+    if (SUCCEEDED(hr)) hr = copy->AddBuffer(buffer.Get());
+    if (SUCCEEDED(hr)) hr = sample->CopyAllItems(copy.Get());
+    if (FAILED(hr)) return hr;
+    LONGLONG time = 0;
+    if (SUCCEEDED(sample->GetSampleTime(&time))) copy->SetSampleTime(time);
+    if (SUCCEEDED(sample->GetSampleDuration(&time))) copy->SetSampleDuration(time);
+    sample = copy;
+    return S_OK;
+}
+
 // Feeds an MFT and collects its output samples, for synchronous MFTs
 // (ProcessInput / ProcessOutput) and asynchronous ones (METransformNeedInput /
 // METransformHaveOutput events) alike.
@@ -113,9 +169,18 @@ HRESULT for_each_mft(const GUID &category, const MFT_REGISTER_TYPE_INFO *input,
 // surfaces -- has a fixed pool of them, and while they wait unreleased here
 // ProcessOutput blocks until one comes back: pulling everything it has ready
 // (a reordering decoder releases a burst, a drain all of its pictures)
-// would never return.
+// would never return. A caller that sends on without receiving has them pile
+// up all the same: only the first one waiting keeps its surface then, and the
+// ones behind it are copied off theirs.
 class MfPump {
 public:
+    struct Output {
+        ComPtr<IMFSample> sample;
+        // The one it was decoded with: a later one may be in force by the time
+        // it is received. Null unless this decodes video.
+        std::shared_ptr<const VideoFormat> format;
+    };
+
     ComPtr<IMFTransform> mft;
     ComPtr<IMFMediaEventGenerator> events;
     bool async = false;
@@ -124,7 +189,8 @@ public:
     int need_input = 0;
     bool draining = false;
     bool drained = false;
-    std::deque<ComPtr<IMFSample>> outputs;
+    std::deque<Output> outputs;
+    std::shared_ptr<const VideoFormat> format; // of the outputs to come
     // Renegotiates the output type on MF_E_TRANSFORM_STREAM_CHANGE.
     std::function<HRESULT()> on_stream_change;
 
@@ -190,7 +256,12 @@ public:
                 continue;
             }
             if (FAILED(hr)) return hr;
-            if (produced) outputs.push_back(produced);
+            if (!produced) return S_OK;
+            if (!outputs.empty()) {
+                hr = detach_surface(produced);
+                if (FAILED(hr)) return hr;
+            }
+            outputs.push_back({produced, format});
             return S_OK;
         }
         return MF_E_TRANSFORM_STREAM_CHANGE;
@@ -738,7 +809,7 @@ avb_result AvbStreamEncoderMediaFoundation::receive(AvbStreamEncodedPacket &out)
             return AVB_ERROR_ENCODE_FAILED;
         }
         while (!m.pump.outputs.empty()) {
-            ComPtr<IMFSample> sample = m.pump.outputs.front();
+            ComPtr<IMFSample> sample = m.pump.outputs.front().sample;
             m.pump.outputs.pop_front();
             if (!contiguous_bytes(sample.Get(), m.bytes) || m.bytes.empty()) continue;
             out.data.swap(m.bytes);
@@ -803,12 +874,6 @@ struct AvbStreamDecoderMediaFoundation::Impl {
     bool native_output = false;
     avb_hardware_device hw = AVB_HW_DEVICE_AUTO;
 
-    int coded_width = 0, coded_height = 0;
-    int width = 0, height = 0;
-    int stride = 0;
-    bool bt709 = false;
-    bool full_range = false;
-    bool color_known = false;
     int64_t input_index = 0;
     std::vector<uint8_t> nv12;
     std::vector<uint8_t> frame_buf;
@@ -833,27 +898,29 @@ struct AvbStreamDecoderMediaFoundation::Impl {
         if (FAILED(hr)) return hr;
         UINT32 cw = 0, ch = 0;
         MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &cw, &ch);
-        coded_width = (int)cw;
-        coded_height = (int)ch;
-        width = coded_width;
-        height = coded_height;
+        VideoFormat f;
+        f.coded_width = (int)cw;
+        f.coded_height = (int)ch;
+        f.width = f.coded_width;
+        f.height = f.coded_height;
         MFVideoArea area{};
         if (SUCCEEDED(type->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, (UINT8 *)&area, sizeof(area), nullptr)) &&
             area.Area.cx > 0 && area.Area.cy > 0 &&
             area.Area.cx <= (LONG)cw && area.Area.cy <= (LONG)ch) {
-            width = (int)area.Area.cx;
-            height = (int)area.Area.cy;
+            f.width = (int)area.Area.cx;
+            f.height = (int)area.Area.cy;
         }
         UINT32 default_stride = 0;
-        stride = SUCCEEDED(type->GetUINT32(MF_MT_DEFAULT_STRIDE, &default_stride)) &&
-                         (int)default_stride > 0
-                     ? (int)default_stride : coded_width;
+        f.stride = SUCCEEDED(type->GetUINT32(MF_MT_DEFAULT_STRIDE, &default_stride)) &&
+                           (int)default_stride > 0
+                       ? (int)default_stride : f.coded_width;
         UINT32 matrix = 0, range = 0;
-        color_known = SUCCEEDED(type->GetUINT32(MF_MT_YUV_MATRIX, &matrix));
-        bt709 = color_known ? matrix == MFVideoTransferMatrix_BT709
-                            : avb::detail::use_bt709(width, height);
-        full_range = SUCCEEDED(type->GetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, &range)) &&
-                     range == MFNominalRange_0_255;
+        const bool color_known = SUCCEEDED(type->GetUINT32(MF_MT_YUV_MATRIX, &matrix));
+        f.bt709 = color_known ? matrix == MFVideoTransferMatrix_BT709
+                              : avb::detail::use_bt709(f.width, f.height);
+        f.full_range = SUCCEEDED(type->GetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, &range)) &&
+                       range == MFNominalRange_0_255;
+        pump.format = std::make_shared<const VideoFormat>(f);
         return S_OK;
     }
 
@@ -1130,11 +1197,13 @@ avb_result AvbStreamDecoderMediaFoundation::receive_video(avb_video_frame &out) 
             return AVB_ERROR_DECODE_FAILED;
         }
         while (!m.pump.outputs.empty()) {
-            ComPtr<IMFSample> sample = m.pump.outputs.front();
+            const ComPtr<IMFSample> sample = m.pump.outputs.front().sample;
+            const std::shared_ptr<const VideoFormat> format = m.pump.outputs.front().format;
             m.pump.outputs.pop_front();
             DWORD buffers = 0;
             sample->GetBufferCount(&buffers);
-            if (buffers == 0 || m.width <= 0 || m.height <= 0) continue;
+            if (buffers == 0 || !format || format->width <= 0 || format->height <= 0) continue;
+            const VideoFormat &f = *format;
             LONGLONG time = 0;
             const double pts = SUCCEEDED(sample->GetSampleTime(&time)) ? (double)time / 1e7 : -1.0;
 
@@ -1153,30 +1222,30 @@ avb_result AvbStreamDecoderMediaFoundation::receive_video(avb_video_frame &out) 
                     m_last_error = "The decoder did not return a D3D11 texture.";
                     return AVB_ERROR_DECODE_FAILED;
                 }
-                avb::detail::init_cpu_frame(out, m.width, m.height, AVB_PIXEL_FORMAT_NV12, pts);
+                avb::detail::init_cpu_frame(out, f.width, f.height, AVB_PIXEL_FORMAT_NV12, pts);
                 out.memory_type = AVB_VIDEO_MEMORY_EXTERNAL;
                 out.external_type = AVB_VIDEO_EXTERNAL_D3D11_TEXTURE;
                 out.hardware_device = AVB_HW_DEVICE_D3D11VA;
                 out.native_handle = texture.Get();
                 out.native_handle_id = subresource;
                 out.native_owner = sample.Get();
-                out.color_range = m.full_range ? AVB_COLOR_RANGE_FULL : AVB_COLOR_RANGE_LIMITED;
-                out.color_matrix = m.bt709 ? AVB_COLOR_MATRIX_BT709 : AVB_COLOR_MATRIX_BT601;
+                out.color_range = f.full_range ? AVB_COLOR_RANGE_FULL : AVB_COLOR_RANGE_LIMITED;
+                out.color_matrix = f.bt709 ? AVB_COLOR_MATRIX_BT709 : AVB_COLOR_MATRIX_BT601;
                 m.retained[sample.Get()] = sample;
                 return AVB_OK;
             }
 
             avb_video_frame nv12{};
-            if (mf_decode_copy_cpu_frame(sample.Get(), m.width, m.height,
-                                         std::max(m.coded_height, m.height), m.stride, false,
+            if (mf_decode_copy_cpu_frame(sample.Get(), f.width, f.height,
+                                         std::max(f.coded_height, f.height), f.stride, false,
                                          AVB_PIXEL_FORMAT_NV12, pts, m.nv12, nv12) != AVB_OK) {
                 m_last_error = "The decoder returned an unreadable NV12 frame.";
                 return AVB_ERROR_DECODE_FAILED;
             }
             if (p.video_format == AVB_PIXEL_FORMAT_NV12) {
                 out = nv12;
-                out.color_range = m.full_range ? AVB_COLOR_RANGE_FULL : AVB_COLOR_RANGE_LIMITED;
-                out.color_matrix = m.bt709 ? AVB_COLOR_MATRIX_BT709 : AVB_COLOR_MATRIX_BT601;
+                out.color_range = f.full_range ? AVB_COLOR_RANGE_FULL : AVB_COLOR_RANGE_LIMITED;
+                out.color_matrix = f.bt709 ? AVB_COLOR_MATRIX_BT709 : AVB_COLOR_MATRIX_BT601;
             } else {
                 avb::detail::Yuv420Planes planes;
                 planes.y = nv12.plane_data[0];
@@ -1184,8 +1253,8 @@ avb_result AvbStreamDecoderMediaFoundation::receive_video(avb_video_frame &out) 
                 planes.u = nv12.plane_data[1];
                 planes.u_stride = nv12.plane_stride[1];
                 planes.nv12 = true;
-                avb::detail::yuv420_to_frame(planes, m.width, m.height, p.video_format, m.bt709,
-                                             m.full_range, pts, m.frame_buf, out);
+                avb::detail::yuv420_to_frame(planes, f.width, f.height, p.video_format, f.bt709,
+                                             f.full_range, pts, m.frame_buf, out);
             }
             out.hardware_device = m.hw;
             return AVB_OK;
@@ -1219,7 +1288,7 @@ avb_result AvbStreamDecoderMediaFoundation::receive_audio(std::vector<float> &ou
             return AVB_ERROR_DECODE_FAILED;
         }
         while (!m.pump.outputs.empty()) {
-            ComPtr<IMFSample> sample = m.pump.outputs.front();
+            ComPtr<IMFSample> sample = m.pump.outputs.front().sample;
             m.pump.outputs.pop_front();
             if (!contiguous_bytes(sample.Get(), m.bytes) || m.bytes.empty() || m.channels <= 0) continue;
             const size_t bytes_per_frame = (size_t)m.channels * (m.bits / 8);

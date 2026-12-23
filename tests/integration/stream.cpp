@@ -235,7 +235,8 @@ void check_video_packets(const VideoRun &run, bool length_prefixed, avb::test::C
 
 void decode_video(avb_backend backend, const VideoRun &run, const std::vector<uint8_t> *extradata,
                   size_t first_packet, avb::test::Context &test, const char *label,
-                  avb_hardware_policy hardware = AVB_HARDWARE_DISABLED, int low_latency = 1) {
+                  avb_hardware_policy hardware = AVB_HARDWARE_DISABLED, int low_latency = 1,
+                  bool send_all_first = false) {
   avb_stream_decode_params params = avb_stream_decode_params_default();
   params.backend = backend;
   params.hardware_policy = hardware;
@@ -289,6 +290,7 @@ void decode_video(avb_backend backend, const VideoRun &run, const std::vector<ui
       test.check(false, "send_packet succeeds");
       break;
     }
+    if (send_all_first) continue;
     const avb_result r = take();
     if (r != AVB_ERROR_AGAIN) {
       std::fprintf(stderr, "%s: receive_video_frame: %s\n", label, stream_error(dec));
@@ -315,6 +317,120 @@ void decode_video(avb_backend backend, const VideoRun &run, const std::vector<ui
   avb_stream_info info{};
   test.check(avb_stream_decoder_get_info(dec, &info) == AVB_OK && info.width == k_width,
              "decoder info reports the frame size");
+  avb_stream_decoder_close(dec);
+}
+
+// Two sizes in one stream, all of it sent before anything is received: every
+// picture keeps the size and level it was encoded with, though the decoder is
+// at the second size by then.
+void resize_while_waiting(avb_backend backend, avb_hardware_policy hardware, avb_video_memory_type memory,
+                          avb::test::Context &test, const char *label) {
+  constexpr int count = 12;
+  const int sizes[2][2] = {{320, 240}, {640, 480}};
+  std::vector<Packet> packets;
+  for (int part = 0; part < 2; ++part) {
+    const int width = sizes[part][0], height = sizes[part][1];
+    avb_video_stream_encode_params params = avb_video_stream_encode_params_default();
+    params.backend = backend;
+    params.video.hardware_policy = AVB_HARDWARE_DISABLED;
+    params.video.width = width;
+    params.video.height = height;
+    params.video.frame_rate = k_fps;
+    params.video.codec = AVB_VIDEO_CODEC_H264;
+    params.video.bitrate = 1000000;
+    params.video.input_format = AVB_PIXEL_FORMAT_BGRA8;
+    params.low_latency = 1;
+    params.bitstream = AVB_BITSTREAM_ANNEXB;
+    avb_stream_encoder *enc = nullptr;
+    if (avb_stream_encoder_open_video(&enc, &params) != AVB_OK) {
+      std::printf("skip %s: %s\n", label, stream_error(enc));
+      avb_stream_encoder_close(enc);
+      return;
+    }
+    std::vector<uint8_t> pixels((size_t)width * height * 4, (uint8_t)(part == 0 ? 80 : 160));
+    for (int i = 0; i < count; ++i) {
+      avb_video_frame frame{};
+      frame.width = width;
+      frame.height = height;
+      frame.format = AVB_PIXEL_FORMAT_BGRA8;
+      frame.memory_type = AVB_VIDEO_MEMORY_CPU;
+      frame.plane_count = 1;
+      frame.plane_data[0] = frame.data = pixels.data();
+      frame.plane_stride[0] = frame.stride = width * 4;
+      frame.data_size = (int)pixels.size();
+      frame.pts_sec = -1.0;
+      test.equal(avb_stream_encoder_send_video(enc, &frame, (part * count + i) / k_fps), AVB_OK,
+                 "send_video succeeds");
+      drain_packets(enc, packets, test);
+    }
+    finish_encoder(enc, packets, test);
+    avb_stream_encoder_close(enc);
+  }
+
+  avb_stream_decode_params params = avb_stream_decode_params_default();
+  params.backend = backend;
+  params.hardware_policy = hardware;
+  params.is_video = 1;
+  params.video_codec = AVB_VIDEO_CODEC_H264;
+  params.low_latency = 1;
+  params.video_memory = memory;
+  const bool native = memory == AVB_VIDEO_MEMORY_EXTERNAL;
+  if (native) params.video_external_type = AVB_VIDEO_EXTERNAL_D3D11_TEXTURE;
+  else params.video_format = AVB_PIXEL_FORMAT_BGRA8;
+  avb_stream_decoder *dec = nullptr;
+  if (avb_stream_decoder_open(&dec, &params) != AVB_OK) {
+    std::printf("skip %s: %s\n", label, stream_error(dec));
+    avb_stream_decoder_close(dec);
+    return;
+  }
+  for (const Packet &p : packets) {
+    avb_encoded_packet pkt{};
+    pkt.data = p.data.data();
+    pkt.size = (int)p.data.size();
+    pkt.pts = p.pts;
+    pkt.dts = p.dts;
+    pkt.time_base_num = 1;
+    pkt.time_base_den = 90000;
+    pkt.keyframe = p.keyframe ? 1 : 0;
+    const avb_result r = avb_stream_decoder_send_packet(dec, &pkt);
+    if (r != AVB_OK) {
+      if (native && !p.pts) { // no hardware decoder to open
+        std::printf("skip %s: %s\n", label, stream_error(dec));
+        avb_stream_decoder_close(dec);
+        return;
+      }
+      std::fprintf(stderr, "%s: send_packet: %s\n", label, stream_error(dec));
+      test.check(false, "send_packet succeeds");
+      break;
+    }
+  }
+  test.equal(avb_stream_decoder_send_packet(dec, nullptr), AVB_OK, "decoder drain");
+  int frames = 0;
+  bool sized = true, level = true, ordered = true;
+  avb_result r;
+  for (;;) {
+    avb_video_frame frame{};
+    r = avb_stream_decoder_receive_video_frame(dec, &frame);
+    if (r != AVB_OK) break;
+    const int part = frames < count ? 0 : 1;
+    ordered = ordered && std::lround(frame.pts_sec * k_fps) == frames;
+    sized = sized && frame.width == sizes[part][0] && frame.height == sizes[part][1];
+    if (native) {
+      level = level && frame.native_handle != nullptr;
+    } else if (sized) {
+      const uint8_t *last = frame.plane_data[0] + (size_t)(frame.height - 1) * frame.plane_stride[0] +
+                            (size_t)(frame.width - 1) * 4;
+      level = level && std::abs((int)last[1] - (part == 0 ? 80 : 160)) < 12;
+    }
+    ++frames;
+    avb_stream_decoder_release_video_frame(dec, &frame);
+  }
+  test.equal(r, AVB_ERROR_EOF, "decoder reaches EOF after drain");
+  std::printf("%s: %d of %zu frames decoded\n", label, frames, packets.size());
+  test.equal(frames, 2 * count, "every picture of both sizes decodes");
+  test.check(ordered, "pictures come in order");
+  test.check(sized, "each picture has the size it was encoded at");
+  test.check(level, native ? "each picture is a texture" : "each picture has its own level");
   avb_stream_decoder_close(dec);
 }
 
@@ -650,6 +766,19 @@ int main(int argc, char **argv) {
   test.section("H.264 decode with reordering");
   decode_video(backend, annexb, nullptr, 0, test, "reorder", AVB_HARDWARE_DISABLED, 0);
   decode_video(backend, annexb, nullptr, 0, test, "reorder-hardware", AVB_HARDWARE_PREFER, 0);
+
+  // Nothing says a caller receives between sends: what waits must not use up the
+  // surfaces a hardware decoder has, which it would then wait for in a send.
+  test.section("H.264 decode sending everything first");
+  decode_video(backend, annexb, nullptr, 0, test, "burst", AVB_HARDWARE_DISABLED, 1, true);
+  decode_video(backend, annexb, nullptr, 0, test, "burst-hardware", AVB_HARDWARE_PREFER, 1, true);
+  decode_video(backend, annexb, nullptr, 0, test, "burst-reorder-hardware", AVB_HARDWARE_PREFER, 0, true);
+
+  test.section("H.264 size change while pictures wait");
+  resize_while_waiting(backend, AVB_HARDWARE_DISABLED, AVB_VIDEO_MEMORY_CPU, test, "resize");
+  resize_while_waiting(backend, AVB_HARDWARE_PREFER, AVB_VIDEO_MEMORY_CPU, test, "resize-hardware");
+  if (backend == AVB_BACKEND_MEDIAFOUNDATION)
+    resize_while_waiting(backend, AVB_HARDWARE_PREFER, AVB_VIDEO_MEMORY_EXTERNAL, test, "resize-texture");
 
   test.section("HEVC Main 10 HDR10");
   hdr10_round_trip(backend, test);
