@@ -50,6 +50,7 @@ struct AvbGstFuncs {
     guint (*gst_buffer_n_memory)(GstBuffer *);
     GstMemory *(*gst_buffer_peek_memory)(GstBuffer *, guint);
     GstMiniObject *(*gst_mini_object_ref)(GstMiniObject *);
+    GstMiniObject *(*gst_mini_object_copy)(const GstMiniObject *);
     void (*gst_mini_object_unref)(GstMiniObject *);
     void (*gst_object_unref)(gpointer);
     gchar *(*gst_filename_to_uri)(const gchar *, GError **);
@@ -75,6 +76,12 @@ struct AvbGstFuncs {
     const gchar *(*gst_element_factory_get_metadata)(GstElementFactory *, const gchar *);
     GstPad *(*gst_element_get_static_pad)(GstElement *, const gchar *);
     GstCaps *(*gst_pad_get_current_caps)(GstPad *);
+    gchar *(*gst_pad_get_stream_id)(GstPad *);
+    gulong (*gst_pad_add_probe)(GstPad *, GstPadProbeType, GstPadProbeCallback,
+                                gpointer, GDestroyNotify);
+    void (*gst_event_parse_caps)(GstEvent *, GstCaps **);
+    GstEvent *(*gst_event_new_caps)(GstCaps *);
+    void (*gst_caps_set_simple)(GstCaps *, const char *, ...);
     const GValue *(*gst_structure_get_value)(const GstStructure *, const gchar *);
     GType (*gst_buffer_get_type)(void);
     gboolean (*gst_pad_send_event)(GstPad *, GstEvent *);
@@ -119,6 +126,8 @@ struct AvbGstFuncs {
     void (*g_object_set)(gpointer, const gchar *, ...);
     void (*g_object_get)(gpointer, const gchar *, ...);
     void (*g_object_unref)(gpointer);
+    gulong (*g_signal_connect_data)(gpointer, const gchar *, GCallback, gpointer,
+                                    GClosureNotify, GConnectFlags);
     gpointer (*g_value_get_object)(const GValue *);
     gpointer (*g_value_get_boxed)(const GValue *);
     void (*g_value_unset)(GValue *);

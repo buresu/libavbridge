@@ -1,9 +1,11 @@
 #include "avb_decoder_gstreamer.hpp"
 #include "avb_drm_fourcc.hpp"
 #include "avb_h264_sps.hpp"
+#include "avb_mov_byte_order.hpp"
 #include "avb_plane_layout.hpp"
 #include "avb_video_plugins.hpp"
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -514,6 +516,64 @@ bool AvbDecoderGStreamer::validate_track_selection(const avb_decode_options &opt
     return true;
 }
 
+void AvbDecoderGStreamer::correct_byte_order(GstElement *demuxer) {
+    m_gst.g_signal_connect_data(demuxer, "pad-added",
+                                G_CALLBACK(on_demuxer_pad_added), this, nullptr,
+                                (GConnectFlags)0);
+}
+
+void AvbDecoderGStreamer::on_deep_element_added(
+    GstBin *, GstBin *, GstElement *element, gpointer self
+) {
+    auto *decoder = static_cast<AvbDecoderGStreamer *>(self);
+    GstElementFactory *factory = decoder->m_gst.gst_element_get_factory(element);
+    if (factory && strcmp(GST_OBJECT_NAME(factory), "qtdemux") == 0)
+        decoder->correct_byte_order(element);
+}
+
+// Nothing has gone through the pad yet: a pad's caps are sent on with its first
+// buffer.
+void AvbDecoderGStreamer::on_demuxer_pad_added(
+    GstElement *, GstPad *pad, gpointer self
+) {
+    auto *decoder = static_cast<AvbDecoderGStreamer *>(self);
+    const AvbGstFuncs &gst = decoder->m_gst;
+    // qtdemux ends a stream's ID with that of its track.
+    gchar *id = gst.gst_pad_get_stream_id(pad);
+    const char *track = id ? strrchr(id, '/') : nullptr;
+    const uint32_t number = track ? (uint32_t)strtoul(track + 1, nullptr, 10) : 0;
+    gst.g_free(id);
+    const auto &tracks = decoder->m_little_endian_tracks;
+    if (std::find(tracks.begin(), tracks.end(), number) != tracks.end())
+        gst.gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+                              on_caps_event, self, nullptr);
+}
+
+GstPadProbeReturn AvbDecoderGStreamer::on_caps_event(
+    GstPad *, GstPadProbeInfo *info, gpointer self
+) {
+    const AvbGstFuncs &gst = static_cast<AvbDecoderGStreamer *>(self)->m_gst;
+    auto *event = static_cast<GstEvent *>(info->data);
+    if (!event || GST_EVENT_TYPE(event) != GST_EVENT_CAPS) return GST_PAD_PROBE_OK;
+    GstCaps *caps = nullptr;
+    gst.gst_event_parse_caps(event, &caps);
+    const char *format = caps
+        ? gst.gst_structure_get_string(gst.gst_caps_get_structure(caps, 0), "format")
+        : nullptr;
+    // A demuxer that heeds the file says so already.
+    const char *right = !format                        ? nullptr
+                        : strcmp(format, "F32BE") == 0 ? "F32LE"
+                        : strcmp(format, "F64BE") == 0 ? "F64LE"
+                                                       : nullptr;
+    if (!right) return GST_PAD_PROBE_OK;
+    auto *corrected = (GstCaps *)gst.gst_mini_object_copy((GstMiniObject *)caps);
+    gst.gst_caps_set_simple(corrected, "format", G_TYPE_STRING, right, nullptr);
+    info->data = gst.gst_event_new_caps(corrected);
+    gst.gst_mini_object_unref((GstMiniObject *)corrected);
+    gst.gst_mini_object_unref((GstMiniObject *)event);
+    return GST_PAD_PROBE_OK;
+}
+
 avb_result AvbDecoderGStreamer::open_custom_file(
     const char *path,
     const avb_decode_options &options
@@ -572,6 +632,12 @@ avb_result AvbDecoderGStreamer::open_custom_file(
     if (want_audio) {
         m_audio_sink = m_gst.gst_bin_get_by_name((GstBin *)m_pipeline, "avb_asink");
         if (m_audio_sink) m_gst.gst_app_sink_set_drop((GstAppSink *)m_audio_sink, FALSE);
+        GstElement *demuxer = m_little_endian_tracks.empty()
+            ? nullptr : m_gst.gst_bin_get_by_name((GstBin *)m_pipeline, "demux");
+        if (demuxer) {
+            correct_byte_order(demuxer);
+            m_gst.gst_object_unref(demuxer);
+        }
     }
     if (!m_video_sink) {
         set_error("Custom GStreamer pipeline did not create a video appsink.");
@@ -677,6 +743,10 @@ avb_result AvbDecoderGStreamer::open_file(const char *path, const avb_decode_opt
         return AVB_ERROR_INVALID_ARGUMENT;
     }
 
+    m_little_endian_tracks.clear();
+    if (options.enable_audio)
+        m_little_endian_tracks = AvbMovByteOrder::little_endian_float_tracks(path);
+
     if (avb_wants_custom_video(options)) {
         avb_result custom_res = open_custom_file(path, options);
         if (custom_res == AVB_OK) return AVB_OK;
@@ -740,6 +810,10 @@ avb_result AvbDecoderGStreamer::open_playbin(
         return AVB_ERROR_OPEN_FAILED;
     }
     m_gst.g_object_set(m_pipeline, "uri", uri, nullptr);
+    if (!m_little_endian_tracks.empty())
+        m_gst.g_signal_connect_data(m_pipeline, "deep-element-added",
+                                    G_CALLBACK(on_deep_element_added), this,
+                                    nullptr, (GConnectFlags)0);
 
     // Resolve requested output video pixel format.
     const char *vfmt = "BGRA";

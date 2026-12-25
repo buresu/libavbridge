@@ -62,6 +62,10 @@ if(AVB_ENABLE_GSTREAMER)
     target_include_directories(avb_gstreamer_errors PRIVATE ${GST_INCLUDE_DIRS})
     target_link_directories(avb_gstreamer_errors PRIVATE ${GST_LIBRARY_DIRS})
     target_link_libraries(avb_gstreamer_errors PRIVATE ${GST_LIBRARIES})
+    avb_add_test_binary(avb_gstreamer_byte_order platform/gstreamer_byte_order.cpp)
+    avb_add_ctest(byte_order_gstreamer avb_gstreamer_byte_order
+        "platform;decode;backend-gstreamer"
+        "${CMAKE_CURRENT_BINARY_DIR}/byte_order.mov")
 endif()
 avb_add_test_binary(avb_bitstream_contract contract/bitstream.cpp)
 target_sources(avb_bitstream_contract PRIVATE ${PROJECT_SOURCE_DIR}/src/avb_bitstream.cpp)

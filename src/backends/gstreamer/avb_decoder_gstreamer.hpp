@@ -53,6 +53,15 @@ private:
     avb_result open_custom_file(const char *path, const avb_decode_options &options);
     avb_result open_playbin(const char *path, const avb_decode_options &options,
                             bool software_only);
+    // Called for each element of a pipeline that is a demuxer, on whatever
+    // thread adds it: its tracks in m_little_endian_tracks are told as what they
+    // are (AvbMovByteOrder).
+    void correct_byte_order(GstElement *demuxer);
+    static void on_deep_element_added(GstBin *, GstBin *, GstElement *element,
+                                      gpointer self);
+    static void on_demuxer_pad_added(GstElement *, GstPad *pad, gpointer self);
+    static GstPadProbeReturn on_caps_event(GstPad *, GstPadProbeInfo *info,
+                                           gpointer self);
     bool find_hardware_video_decoder(avb_hardware_device &out_device);
     avb_color_range declared_color_range(GstElement *decoder);
     void fill_color_metadata(const GstCaps *caps, avb_video_frame &frame);
@@ -110,6 +119,9 @@ private:
     // Decoded interleaved-float audio waiting to be consumed (drain loop and
     // head-PTS bookkeeping live in AvbAudioBuffer).
     AvbAudioBuffer     m_audio;
+
+    // Of the file being opened, and as it is for as long as a pipeline runs.
+    std::vector<uint32_t> m_little_endian_tracks;
 
     bool m_audio_eof = false;
     bool m_audio_failed = false;
