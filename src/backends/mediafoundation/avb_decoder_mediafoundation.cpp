@@ -942,8 +942,11 @@ bool AvbDecoderMediaFoundation::fill_audio_buffer() {
         int skip_frames = 0;
         const double sample_pts = static_cast<double>(ts) / 1e7;
         if (m_impl->audio_seek_pending && sample_pts < m_impl->seek_target_sec) {
+            // Times are cut to 100 ns, the block's and an edit's: a frame that
+            // little before the target is the one at it.
+            const double cut = 2e-7 * m_impl->sample_rate;
             const double skip = std::ceil(
-                (m_impl->seek_target_sec - sample_pts) * m_impl->sample_rate - 1e-7);
+                (m_impl->seek_target_sec - sample_pts) * m_impl->sample_rate - cut);
             if (skip >= n / m_impl->channels) {
                 buf->Unlock();
                 continue;

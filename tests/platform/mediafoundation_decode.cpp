@@ -141,6 +141,19 @@ void check_audio_seek(avb::test::Context &test, const char *path) {
     double pts = -1.0;
     test.equal(avb_decoder_read_audio_f32(decoder, samples.data(), 257, &pts), 257, "audio reads after seek");
     test.near(pts, 0.501, 1.0 / info.audio.sample_rate, "seek retains audio after target within its block");
+    // Sent to a frame, it starts with that one, whichever way the frames'
+    // time was cut to Media Foundation's 100 ns.
+    const double rate = info.audio.sample_rate;
+    int missed = 0;
+    for (int frame = 1000; frame < static_cast<int>(rate * 0.9); frame += 997) {
+        const double target = frame / rate;
+        pts = -1.0;
+        if (avb_decoder_seek(decoder, target, nullptr) != AVB_OK ||
+            avb_decoder_read_audio_f32(decoder, samples.data(), 1, &pts) != 1 ||
+            std::abs(pts - target) * rate > 0.5)
+            ++missed;
+    }
+    test.equal(missed, 0, "seek starts with the frame at the target");
     avb_decoder_close(decoder);
 }
 
