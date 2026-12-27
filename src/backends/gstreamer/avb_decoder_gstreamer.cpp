@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 // playbin "flags" bits (from playbin's GstPlayFlags; values are stable ABI).
 // Defined locally so we don't depend on the flags enum being in public headers.
@@ -916,6 +917,18 @@ avb_result AvbDecoderGStreamer::open_playbin(
             }
         }
         flags |= AVB_GST_PLAY_FLAG_VIDEO;
+    }
+
+    // A stream that is not read still needs a sink. Where playbin has none it
+    // creates and starts the display and sound sinks of the system to find what
+    // a decoder may output, whatever the flags say, and some of those crash on
+    // a machine without a display (DirectFB).
+    for (const auto &[enabled, property] :
+         {std::pair{options.enable_audio, "audio-sink"},
+          std::pair{options.enable_video, "video-sink"}}) {
+        if (enabled) continue;
+        if (GstElement *unused = m_gst.gst_element_factory_make("fakesink", nullptr))
+            m_gst.g_object_set(m_pipeline, property, unused, nullptr);
     }
 
     m_gst.g_object_set(m_pipeline, "flags", flags, nullptr);
