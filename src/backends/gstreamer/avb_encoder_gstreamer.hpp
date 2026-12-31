@@ -24,6 +24,7 @@ public:
 private:
     void close_internal();
     avb_result check_bus_error(); // poll the bus, surface any ERROR message
+    avb_result wait_for_video_queue(size_t frame_bytes);
     avb_result write_custom_video_packet(avb_encoded_packet &packet, double fallback_pts);
     avb_result update_dmabuf_caps(const avb_video_frame &frame);
     GstBuffer *build_dmabuf_buffer(const avb_video_frame &frame);

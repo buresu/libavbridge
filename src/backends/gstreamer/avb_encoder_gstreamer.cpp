@@ -5,12 +5,14 @@
 #include "avb_video_plugins.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cinttypes>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <unistd.h>
 
 static bool avb_is_compressed_format(avb_pixel_format fmt) {
@@ -101,6 +103,22 @@ avb_result AvbEncoderGStreamer::check_bus_error() {
     }
     m_gst.gst_object_unref(bus);
     return r;
+}
+
+// Hold the caller back until the encoder has taken most of the raw frames pushed
+// so far. A raw frame is megabytes, so letting them pile up whenever encoding is
+// slower than the caller exhausts memory. This polls rather than using appsrc's
+// block=true, which would never return once a failed pipeline stops consuming.
+avb_result AvbEncoderGStreamer::wait_for_video_queue(size_t frame_bytes) {
+    constexpr guint64 max_queued_frames = 4;
+    for (;;) {
+        guint64 queued = 0;
+        m_gst.g_object_get(m_vsrc, "current-level-bytes", &queued, nullptr);
+        if (queued < max_queued_frames * frame_bytes) return AVB_OK;
+        avb_result res = check_bus_error();
+        if (res != AVB_OK) return res;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 }
 
 avb_result AvbEncoderGStreamer::update_dmabuf_caps(const avb_video_frame &frame) {
@@ -473,13 +491,16 @@ avb_result AvbEncoderGStreamer::open(const char *path, const avb_encode_options 
     }
 
     // Build the pipeline: muxer + filesink, plus an appsrc->encoder chain per
-    // enabled track. max-bytes=0 makes each appsrc queue unbounded so pushing
-    // one track far ahead of the other never blocks (and never deadlocks the
-    // muxer), mirroring the FFmpeg encoder's unbounded audio FIFO.
+    // enabled track. max-bytes=0 makes each appsrc queue unbounded; raw CPU video
+    // is held back by wait_for_video_queue() instead. The queue behind the video
+    // encoder is unbounded too: it holds small encoded packets, and it lets one
+    // track run far ahead of the other without blocking (or deadlocking) on the
+    // muxer, mirroring the FFmpeg encoder's unbounded audio FIFO.
     // The video encoder + parser tail (venc/vparse) is identical across the
     // CPU/native/external/HW variants; only the appsrc and pre-encode elements
     // differ. Build the shared tail once and reuse it.
-    std::string venc_tail = std::string(venc) + " ! " + vparse + " queue ! mux. ";
+    std::string venc_tail = std::string(venc) + " ! " + vparse +
+        " queue max-size-buffers=0 max-size-bytes=0 max-size-time=0 ! mux. ";
 
     std::string desc = std::string(mux) + " name=mux ! filesink name=sink ";
     if (options.video.enable) {
@@ -491,11 +512,14 @@ avb_result AvbEncoderGStreamer::open(const char *path, const avb_encode_options 
         } else if (m_hw_video && m_input_memory == AVB_VIDEO_MEMORY_EXTERNAL) {
             desc += "appsrc name=vsrc is-live=false format=time max-bytes=0 block=true max-buffers=4 ! "
                     "queue max-size-buffers=4 max-size-bytes=0 max-size-time=0 ! vapostproc ! " + venc_tail;
-        } else if (m_hw_video) {
-            desc += "appsrc name=vsrc is-live=false format=time max-bytes=0 block=true max-buffers=4 ! videoconvert ! "
-                    "vapostproc ! " + venc_tail;
         } else {
-            desc += "appsrc name=vsrc is-live=false format=time max-bytes=0 ! videoconvert ! " + venc_tail;
+            // Left to negotiate, RGB input becomes 4:4:4 wherever the encoder
+            // takes it, which few players decode. Odd sizes have no 4:2:0 form
+            // in every encoder, so those keep whatever is negotiated.
+            const char *chroma = m_width % 2 == 0 && m_height % 2 == 0
+                ? "video/x-raw,format=(string){I420,NV12} ! " : "";
+            desc += std::string("appsrc name=vsrc is-live=false format=time max-bytes=0 ! videoconvert ! ") +
+                    chroma + (m_hw_video ? "vapostproc ! " : "") + venc_tail;
         }
     }
     if (options.audio.enable) {
@@ -666,6 +690,9 @@ avb_result AvbEncoderGStreamer::write_video(const avb_video_frame &frame, double
     int    *dst_stride  = layout.stride;
     size_t *plane_off   = layout.offset;
     size_t  total       = layout.total;
+
+    avb_result wait_res = wait_for_video_queue(total);
+    if (wait_res != AVB_OK) return wait_res;
 
     m_stage.resize(total);
     for (int pl = 0; pl < plane_count && pl < frame.plane_count; ++pl) {
